@@ -382,6 +382,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <label class="date-field">Desde <input id="dateFrom" type="date" aria-label="Fecha desde" /></label>
         <label class="date-field">Hasta <input id="dateTo" type="date" aria-label="Fecha hasta" /></label>
         <input id="searchInput" type="search" placeholder="Buscar ticket, direccion o descripcion" aria-label="Buscar" />
+        <button id="normalizerButton" type="button">Normalizar direcciones</button>
         <button id="editButton" type="button">Editar ubicaciones</button>
         <button id="exportButton" type="button">Exportar correcciones</button>
         <button id="fitButton" type="button">Ver todos</button>
@@ -393,7 +394,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <div class="stat"><b id="visibleCount">0</b><span>visibles</span></div>
           <div class="stat"><b id="totalCount">0</b><span>geolocalizados</span></div>
           <div class="stat"><b id="pendingCount">0</b><span>pendientes visibles</span></div>
+          <div class="stat"><b id="callNeighborCount">0</b><span>llamar al vecino</span></div>
           <div class="stat"><b id="issueCount">0</b><span>tipos de problema</span></div>
+          <div class="stat"><b id="sourceCount">0</b><span>tipos de fuente</span></div>
         </section>
         <section class="legend">
           <div class="legend-title">Estados</div>
@@ -425,6 +428,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
   <script>
     const TICKETS = __DATA__;
+    const SUMMARY = __SUMMARY__;
     const COLORS = {
       "Pendiente": "#d97706",
       "Abierto": "#168aad",
@@ -446,11 +450,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     const markersLayer = L.layerGroup().addTo(map);
     const markerByIndex = new Map();
-    const STORAGE_KEY = "reclamos_hidricos_location_edits_v1";
+    const STORAGE_KEY = "__STORAGE_KEY__";
     const SERVER_ORIGIN = window.location.protocol.startsWith("http")
       ? window.location.origin
       : "http://127.0.0.1:8765";
-    const APPLY_ENDPOINT = `${SERVER_ORIGIN}/api/apply-corrections`;
+    const APPLY_ENDPOINT = `${SERVER_ORIGIN}__APPLY_ENDPOINT__`;
+    const NORMALIZER_HREF = "__NORMALIZER_HREF__";
     const savedCount = new URLSearchParams(window.location.search).get("actualizado");
     if (savedCount !== null) {
       localStorage.removeItem(STORAGE_KEY);
@@ -468,6 +473,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const searchInput = document.getElementById("searchInput");
     const results = document.getElementById("results");
     const editButton = document.getElementById("editButton");
+    const normalizerButton = document.getElementById("normalizerButton");
     const editPanel = document.getElementById("editPanel");
     const editStatus = document.getElementById("editStatus");
 
@@ -558,11 +564,21 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       </div>`;
     }
 
-    function addOptions(select, values) {
+    function countBy(items, getter) {
+      return items.reduce((counts, item) => {
+        const value = getter(item);
+        counts[value] = (counts[value] || 0) + 1;
+        return counts;
+      }, {});
+    }
+
+    function addOptions(select, values, counts, allLabel) {
+      const totalOption = select.querySelector("option[value='']");
+      if (totalOption) totalOption.textContent = `${allLabel} (${TICKETS.length})`;
       values.forEach(value => {
         const option = document.createElement("option");
         option.value = value;
-        option.textContent = value;
+        option.textContent = `${value} (${counts[value] || 0})`;
         select.appendChild(option);
       });
     }
@@ -571,15 +587,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const estados = [...new Set(TICKETS.map(t => t.estado || "Sin estado"))].sort();
       const problemas = [...new Set(TICKETS.map(t => t.problema || "Sin problema"))].sort();
       const fuentes = [...new Set(TICKETS.map(t => t.fuente || "Sin fuente"))].sort();
-      addOptions(estadoFilter, estados);
-      addOptions(problemaFilter, problemas);
-      addOptions(fuenteFilter, fuentes);
+      const estadoCounts = countBy(TICKETS, ticket => ticket.estado || "Sin estado");
+      const problemaCounts = countBy(TICKETS, ticket => ticket.problema || "Sin problema");
+      const fuenteCounts = countBy(TICKETS, ticket => ticket.fuente || "Sin fuente");
+      addOptions(estadoFilter, estados, estadoCounts, "Todos los estados");
+      addOptions(problemaFilter, problemas, problemaCounts, "Todos los problemas");
+      addOptions(fuenteFilter, fuentes, fuenteCounts, "Todas las fuentes");
 
       const legendGrid = document.getElementById("legendGrid");
       estados.forEach(estado => {
         const item = document.createElement("div");
         item.className = "legend-item";
-        item.innerHTML = `<span class="dot" style="background:${colorFor(estado)}"></span><span>${escapeHtml(estado)}</span>`;
+        item.innerHTML = `<span class="dot" style="background:${colorFor(estado)}"></span><span>${escapeHtml(estado)} (${estadoCounts[estado] || 0})</span>`;
         legendGrid.appendChild(item);
       });
     }
@@ -660,11 +679,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function updateStats() {
       const pending = visibleTickets.filter(t => (t.estado || "").toLowerCase().includes("pendiente")).length;
       const issueTypes = new Set(visibleTickets.map(t => t.problema || "Sin problema")).size;
+      const sourceTypes = new Set(visibleTickets.map(t => t.fuente || "Sin fuente")).size;
       document.getElementById("visibleCount").textContent = visibleTickets.length;
       document.getElementById("totalCount").textContent = TICKETS.length;
       document.getElementById("pendingCount").textContent = pending;
+      document.getElementById("callNeighborCount").textContent = SUMMARY.callNeighborCount || 0;
       document.getElementById("issueCount").textContent = issueTypes;
-      document.getElementById("resultSummary").textContent = `${visibleTickets.length} de ${TICKETS.length}`;
+      document.getElementById("sourceCount").textContent = sourceTypes;
+      document.getElementById("resultSummary").textContent =
+        `${visibleTickets.length} de ${TICKETS.length} · llamar al vecino: ${SUMMARY.callNeighborCount || 0}`;
     }
 
     function updateEditedCount() {
@@ -902,6 +925,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     searchInput.addEventListener("input", () => applyFilters({ fit: true }));
     document.getElementById("fitButton").addEventListener("click", fitVisible);
     editButton.addEventListener("click", () => setEditMode(!editMode));
+    if (NORMALIZER_HREF) {
+      normalizerButton.addEventListener("click", () => { window.location.href = NORMALIZER_HREF; });
+    } else {
+      normalizerButton.style.display = "none";
+    }
     document.getElementById("exportButton").addEventListener("click", exportCorrectionsCsv);
     document.getElementById("applyCorrections").addEventListener("click", applyCorrectionsToFiles);
     document.getElementById("downloadCorrections").addEventListener("click", exportCorrectionsCsv);
@@ -943,42 +971,95 @@ def clean_value(value):
     return value
 
 
-def build_map(input_csv, output_html):
+def normalize_key(value):
+    value = clean_value(value)
+    return value[:-2] if value.endswith(".0") else value
+
+
+def load_call_neighbor_keys(call_csv):
+    if not call_csv:
+        return set()
+    path = Path(call_csv)
+    if not path.exists():
+        return set()
+    keys = set()
+    with path.open("r", encoding="utf-8-sig", newline="") as file:
+        for row in csv.DictReader(file):
+            key = normalize_key(row.get("ticket") or row.get("id"))
+            if key:
+                keys.add(key)
+    return keys
+
+
+def build_map(
+    input_csv,
+    output_html,
+    call_csv=None,
+    apply_endpoint="/api/apply-corrections",
+    storage_key="reclamos_hidricos_location_edits_v1",
+    normalizer_href="",
+):
+    call_neighbor_keys = load_call_neighbor_keys(call_csv)
     tickets = []
-    with Path(input_csv).open("r", encoding="utf-8", newline="") as file:
+    with Path(input_csv).open("r", encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
         for row in reader:
             if not row.get("lat") or not row.get("lng"):
                 continue
+            ticket = clean_value(row.get("ticket"))
             tickets.append(
                 {
                     "id": clean_value(row.get("id")),
-                    "ticket": clean_value(row.get("ticket")),
+                    "ticket": ticket,
                     "fecha": clean_value(row.get("fecha")),
                     "estado": clean_value(row.get("estado")) or "Sin estado",
                     "direccion": clean_value(row.get("direccion")),
                     "problema": clean_value(row.get("problema")) or "Sin problema",
                     "descripcion": clean_value(row.get("descripcion")),
                     "fuente": clean_value(row.get("fuente")) or "Sin fuente",
+                    "requiereLlamarVecino": ticket in call_neighbor_keys,
                     "lat": float(row["lat"]),
                     "lng": float(row["lng"]),
                 }
             )
 
-    html = HTML_TEMPLATE.replace("__DATA__", json.dumps(tickets, ensure_ascii=False))
+    summary = {
+        "geolocalizados": len(tickets),
+        "callNeighborCount": len(call_neighbor_keys),
+        "callNeighborOnMap": sum(1 for ticket in tickets if ticket["requiereLlamarVecino"]),
+    }
+    html = (
+        HTML_TEMPLATE
+        .replace("__DATA__", json.dumps(tickets, ensure_ascii=False))
+        .replace("__SUMMARY__", json.dumps(summary, ensure_ascii=False))
+        .replace("__APPLY_ENDPOINT__", apply_endpoint)
+        .replace("__STORAGE_KEY__", storage_key)
+        .replace("__NORMALIZER_HREF__", normalizer_href)
+    )
     output_path = Path(output_html)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html, encoding="utf-8")
-    print(json.dumps({"tickets": len(tickets), "output": str(output_path)}, ensure_ascii=False, indent=2))
+    print(json.dumps({"tickets": len(tickets), "output": str(output_path), **summary}, ensure_ascii=False, indent=2))
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Genera un mapa HTML interactivo desde el CSV geolocalizado.")
     parser.add_argument("input_csv")
     parser.add_argument("output_html")
+    parser.add_argument("--call-csv", default="../outputs/reclamos_para_llamar_vecino.csv")
+    parser.add_argument("--apply-endpoint", default="/api/apply-corrections")
+    parser.add_argument("--storage-key", default="reclamos_hidricos_location_edits_v1")
+    parser.add_argument("--normalizer-href", default="")
     return parser
 
 
 if __name__ == "__main__":
     args = build_parser().parse_args()
-    build_map(args.input_csv, args.output_html)
+    build_map(
+        args.input_csv,
+        args.output_html,
+        args.call_csv,
+        args.apply_endpoint,
+        args.storage_key,
+        args.normalizer_href,
+    )

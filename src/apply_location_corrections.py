@@ -51,22 +51,40 @@ def generate_kmz(rows, kmz_path, name="Reclamos Hidricos geolocalizados"):
     return len(mapped)
 
 
+def normalize_key(value):
+    value = str(value or "").strip()
+    return value[:-2] if value.endswith(".0") else value
+
+
 def correction_key(correction):
-    return str(correction.get("ticket") or correction.get("id") or "").strip()
+    return normalize_key(correction.get("ticket") or correction.get("id"))
 
 
 def row_key(row):
-    return str(row.get("ticket") or row.get("id") or "").strip()
+    return normalize_key(row.get("ticket") or row.get("id"))
+
+
+def read_csv_rows(csv_path):
+    with Path(csv_path).open("r", encoding="utf-8", newline="") as file:
+        reader = csv.DictReader(file)
+        return list(reader), list(reader.fieldnames or [])
+
+
+def write_csv_rows(csv_path, fieldnames, rows):
+    with Path(csv_path).open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
 
 
 def apply_corrections(csv_path, kmz_path, corrections):
     csv_path = Path(csv_path)
-    with csv_path.open("r", encoding="utf-8", newline="") as file:
-        reader = csv.DictReader(file)
-        rows = list(reader)
-        fieldnames = list(reader.fieldnames or [])
+    rows, fieldnames = read_csv_rows(csv_path)
 
     correction_by_key = {correction_key(item): item for item in corrections if correction_key(item)}
+    for field in ["direccion_corregida", "nota_correccion"]:
+        if any(item.get(field) for item in corrections) and field not in fieldnames:
+            fieldnames.append(field)
     updated = 0
     for row in rows:
         correction = correction_by_key.get(row_key(row))
@@ -74,17 +92,49 @@ def apply_corrections(csv_path, kmz_path, corrections):
             continue
         row["lat"] = str(correction["lat"])
         row["lng"] = str(correction["lng"])
+        if correction.get("direccion_corregida"):
+            row["direccion_corregida"] = str(correction["direccion_corregida"]).strip()
+        if correction.get("nota_correccion"):
+            row["nota_correccion"] = str(correction["nota_correccion"]).strip()
         if "fuente" in row:
             row["fuente"] = "Correccion manual"
         updated += 1
 
-    with csv_path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    write_csv_rows(csv_path, fieldnames, rows)
 
     mapped = generate_kmz(rows, kmz_path)
     return {"updated": updated, "mapped": mapped, "csv": str(csv_path), "kmz": str(kmz_path)}
+
+
+def sync_manual_corrections(source_csv, target_csv, target_kmz):
+    source_rows, _source_fields = read_csv_rows(source_csv)
+    target_rows, target_fields = read_csv_rows(target_csv)
+    manual_by_key = {
+        row_key(row): row
+        for row in source_rows
+        if row_key(row)
+        and str(row.get("fuente", "")).strip().lower() == "correccion manual"
+        and row.get("lat")
+        and row.get("lng")
+    }
+
+    updated = 0
+    for row in target_rows:
+        source = manual_by_key.get(row_key(row))
+        if not source:
+            continue
+        if row.get("lat") == source.get("lat") and row.get("lng") == source.get("lng"):
+            continue
+        row["lat"] = source["lat"]
+        row["lng"] = source["lng"]
+        if "fuente" in row:
+            row["fuente"] = "Correccion manual"
+        updated += 1
+
+    if updated:
+        write_csv_rows(target_csv, target_fields, target_rows)
+    mapped = generate_kmz(target_rows, target_kmz)
+    return {"updated": updated, "mapped": mapped, "csv": str(Path(target_csv)), "kmz": str(Path(target_kmz))}
 
 
 def main():

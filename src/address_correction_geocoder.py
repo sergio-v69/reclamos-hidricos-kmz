@@ -1,6 +1,10 @@
 import csv
 import json
+import re
 import time
+import unicodedata
+import urllib.parse
+import urllib.request
 from pathlib import Path
 
 from apply_location_corrections import generate_kmz
@@ -78,6 +82,111 @@ def user_facing_geocode_error(error):
     return message
 
 
+def normalize_text(value):
+    text = unicodedata.normalize("NFKD", str(value or ""))
+    text = "".join(char for char in text if not unicodedata.combining(char))
+    text = text.casefold()
+    replacements = {
+        "pje": "pasaje",
+        "avda": "avenida",
+        "av.": "avenida",
+        "av ": "avenida ",
+        "gral": "general",
+        "pte": "presidente",
+    }
+    for old, new in replacements.items():
+        text = text.replace(old, new)
+    return re.sub(r"[^a-z0-9]+", " ", text).strip()
+
+
+def address_words(address):
+    text = normalize_text(address)
+    text = re.sub(r"\b\d+\b", " ", text)
+    stopwords = {
+        "al",
+        "altura",
+        "entre",
+        "calle",
+        "casa",
+        "chacra",
+        "ciudad",
+        "dpto",
+        "manzana",
+        "mz",
+        "parcela",
+        "pasaje",
+        "pc",
+        "resistencia",
+        "chaco",
+        "argentina",
+        "y",
+    }
+    words = [word for word in text.split() if len(word) > 2 and word not in stopwords]
+    return words[:5]
+
+
+def geocode_candidates(query, bounds, limit=8):
+    params = {
+        "q": query,
+        "format": "jsonv2",
+        "limit": limit,
+        "addressdetails": 0,
+        "bounded": 1,
+        "countrycodes": "ar",
+        "viewbox": f"{bounds['lng_min']},{bounds['lat_max']},{bounds['lng_max']},{bounds['lat_min']}",
+    }
+    url = "https://nominatim.openstreetmap.org/search?" + urllib.parse.urlencode(params)
+    request = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": "reclamos-hidricos-kmz/1.0",
+            "Accept": "application/json",
+        },
+    )
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    candidates = []
+    for result in data:
+        lat = parse_number(result.get("lat"))
+        lng = parse_number(result.get("lon"))
+        if lat is not None and lng is not None and in_bounds(lat, lng, bounds):
+            candidates.append(
+                {
+                    "lat": lat,
+                    "lng": lng,
+                    "display_name": result.get("display_name", ""),
+                    "importance": result.get("importance"),
+                }
+            )
+    return candidates
+
+
+def score_candidate(address, candidate):
+    words = address_words(address)
+    if not words:
+        return 1
+    display = normalize_text(candidate.get("display_name", ""))
+    matches = sum(1 for word in words if word in display)
+    return matches / max(len(words), 1)
+
+
+def best_geocode_candidate(address, query, bounds):
+    candidates = geocode_candidates(query, bounds)
+    if not candidates:
+        return None, []
+    scored = sorted(
+        ((score_candidate(address, candidate), candidate) for candidate in candidates),
+        key=lambda item: (item[0], item[1].get("importance") or 0),
+        reverse=True,
+    )
+    best_score, best = scored[0]
+    if best_score < 0.5 and address_words(address):
+        return None, candidates
+    best = dict(best)
+    best["match_score"] = round(best_score, 3)
+    return best, candidates
+
+
 def test_geocode_address(address, cache_path, bounds=None):
     bounds = bounds or {
         "lat_min": -27.55,
@@ -90,15 +199,23 @@ def test_geocode_address(address, cache_path, bounds=None):
         raise ValueError("Ingrese una direccion corregida para probar.")
 
     cache_path = Path(cache_path)
-    cache = load_json(cache_path, {})
     query = f"{address}, Resistencia, Chaco, Argentina"
+    cache_key = f"test-v2::{query}"
+    cache = load_json(cache_path, {})
     if is_cached_error(cache.get(query)):
         cache.pop(query, None)
         save_json(cache_path, cache)
-    from_cache = query in cache
+    if is_cached_error(cache.get(cache_key)):
+        cache.pop(cache_key, None)
+        save_json(cache_path, cache)
+    from_cache = cache_key in cache
     if not from_cache:
         try:
-            cache[query] = geocode(query, bounds)
+            best, candidates = best_geocode_candidate(address, query, bounds)
+            cache[cache_key] = {
+                "best": best,
+                "candidates": candidates,
+            }
         except Exception as exc:
             return {
                 "found": False,
@@ -109,7 +226,7 @@ def test_geocode_address(address, cache_path, bounds=None):
             }
         save_json(cache_path, cache)
 
-    cached = cache.get(query)
+    cached = cache.get(cache_key)
     if not cached:
         return {"found": False, "query": query, "from_cache": from_cache, "message": "No se encontro una ubicacion."}
     if is_cached_error(cached):
@@ -120,6 +237,19 @@ def test_geocode_address(address, cache_path, bounds=None):
             "temporary_error": True,
             "message": user_facing_geocode_error(cached["error"]),
         }
+    if isinstance(cached, dict) and "best" in cached:
+        best = cached.get("best")
+        if not best:
+            return {
+                "found": False,
+                "query": query,
+                "from_cache": from_cache,
+                "message": "No se encontro una coincidencia confiable con la calle ingresada.",
+                "candidates": cached.get("candidates", []),
+            }
+        cached = best
+    elif not isinstance(cached, dict):
+        cached = geocode(query, bounds)
 
     lat = parse_number(cached.get("lat"))
     lng = parse_number(cached.get("lng"))
@@ -134,6 +264,7 @@ def test_geocode_address(address, cache_path, bounds=None):
         "lng": lng,
         "display_name": cached.get("display_name", ""),
         "importance": cached.get("importance"),
+        "match_score": cached.get("match_score"),
     }
 
 
@@ -266,7 +397,7 @@ def geocode_corrected_addresses(
         writer.writerows(rows)
 
     mapped = generate_kmz(rows, kmz_path)
-    build_map(csv_path, map_html_path)
+    build_map(csv_path, map_html_path, call_csv)
     call_result = write_needs_call_csv(rows, call_csv, corrections)
     unresolved = write_unresolved(rows, unresolved_csv, corrections)
     return {
