@@ -3,6 +3,11 @@ import csv
 import json
 from pathlib import Path
 
+try:
+    from html_safe import fill_template, html_text, json_for_script
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.html_safe import fill_template, html_text, json_for_script
+
 from address_correction_geocoder import load_address_corrections, ticket_key
 
 
@@ -119,20 +124,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     </main>
   </div>
 
-  <form id="saveForm" method="POST" action="__ADDRESS_ENDPOINT__" style="display:none">
-    <input id="savePayload" name="corrections" type="hidden" />
-  </form>
-  <form id="geocodeForm" method="POST" action="__GEOCODE_ENDPOINT__" style="display:none">
-    <input id="geocodePayload" name="corrections" type="hidden" />
-  </form>
-
   <script>
     const TICKETS = __TICKETS__;
     const INITIAL_CORRECTIONS = __CORRECTIONS__;
     const REVIEW_MODE = __REVIEW_MODE__;
-    const STORAGE_KEY = "__STORAGE_KEY__";
-    const REVIEWED_STORAGE_KEY = "__REVIEWED_STORAGE_KEY__";
-    const APPLY_CORRECTIONS_ENDPOINT = "__APPLY_ENDPOINT__";
+    const STORAGE_KEY = __STORAGE_KEY__;
+    const REVIEWED_STORAGE_KEY = __REVIEWED_STORAGE_KEY__;
+    const APPLY_CORRECTIONS_ENDPOINT = __APPLY_ENDPOINT__;
+    const ADDRESS_ENDPOINT = __ADDRESS_ENDPOINT__;
+    const GEOCODE_ENDPOINT = __GEOCODE_ENDPOINT__;
     let corrections = loadCorrections();
     let reviewedTickets = loadReviewedTickets();
     let currentKey = TICKETS[0] ? ticketKey(TICKETS[0]) : "";
@@ -746,16 +746,23 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       document.getElementById("reviewedCount").textContent = Object.keys(reviewedTickets).length;
     }
 
-    function submitForm(formId, payloadId) {
+    async function sendAllCorrections(endpoint, buttonId, timeout, resultQuery) {
       updateCurrentFromInputs({ rerenderList: true });
       const rows = correctionRows();
       if (!rows.length) {
         alert("No hay direcciones corregidas para guardar.");
         return;
       }
-      document.getElementById(formId).action = apiUrl(document.getElementById(formId).getAttribute("action"));
-      document.getElementById(payloadId).value = JSON.stringify(rows);
-      document.getElementById(formId).submit();
+      const button = document.getElementById(buttonId);
+      if (button) button.disabled = true;
+      setEditorStatus("Enviando al servidor...", "");
+      try {
+        const result = await postJson(endpoint, { corrections: rows }, timeout);
+        window.location.href = `${window.location.pathname}?${resultQuery(result)}`;
+      } catch (error) {
+        setEditorStatus(`No se pudo guardar: ${error.message}`, "error");
+        if (button) button.disabled = false;
+      }
     }
 
     async function runMlQualityCheck() {
@@ -783,10 +790,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     document.getElementById("statusFilter").addEventListener("change", renderList);
     document.getElementById("showMlReviewOnly").addEventListener("click", showMlReviewOnly);
     if (!REVIEW_MODE) {
-      document.getElementById("saveAll").addEventListener("click", () => submitForm("saveForm", "savePayload"));
+      document.getElementById("saveAll").addEventListener("click", () =>
+        sendAllCorrections(ADDRESS_ENDPOINT, "saveAll", 30000, result => `guardadas=${result.saved}`)
+      );
       document.getElementById("geocodeAll").addEventListener("click", () => {
         if (confirm("Guardar y geolocalizar las direcciones corregidas? Esto puede tardar si hay muchas.")) {
-          submitForm("geocodeForm", "geocodePayload");
+          sendAllCorrections(
+            GEOCODE_ENDPOINT,
+            "geocodeAll",
+            15 * 60 * 1000,
+            result => `geolocalizadas=${result.updated}&pendientes=${result.unresolved ?? ""}`
+          );
         }
       });
     }
@@ -875,16 +889,21 @@ def build_normalizer(
             if include_geolocated
             else "Tickets sin coordenadas. Edita la direccion, guarda y luego geolocaliza las corregidas."
         )
-    html = HTML_TEMPLATE.replace("__TICKETS__", json.dumps(tickets, ensure_ascii=False))
-    html = html.replace("__CORRECTIONS__", json.dumps(corrections, ensure_ascii=False))
-    html = html.replace("__REVIEW_MODE__", "true" if include_geolocated else "false")
-    html = html.replace("__TITLE__", title)
-    html = html.replace("__SUBTITLE__", subtitle)
-    html = html.replace("__APPLY_ENDPOINT__", apply_endpoint)
-    html = html.replace("__ADDRESS_ENDPOINT__", address_endpoint)
-    html = html.replace("__GEOCODE_ENDPOINT__", geocode_endpoint)
-    html = html.replace("__STORAGE_KEY__", storage_key)
-    html = html.replace("__REVIEWED_STORAGE_KEY__", reviewed_storage_key)
+    html = fill_template(
+        HTML_TEMPLATE,
+        {
+            "TICKETS": json_for_script(tickets),
+            "CORRECTIONS": json_for_script(corrections),
+            "REVIEW_MODE": "true" if include_geolocated else "false",
+            "TITLE": html_text(title),
+            "SUBTITLE": html_text(subtitle),
+            "APPLY_ENDPOINT": json_for_script(apply_endpoint),
+            "ADDRESS_ENDPOINT": json_for_script(address_endpoint),
+            "GEOCODE_ENDPOINT": json_for_script(geocode_endpoint),
+            "STORAGE_KEY": json_for_script(storage_key),
+            "REVIEWED_STORAGE_KEY": json_for_script(reviewed_storage_key),
+        },
+    )
     output_path = Path(output_html)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(html, encoding="utf-8")

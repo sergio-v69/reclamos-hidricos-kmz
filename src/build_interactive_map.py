@@ -3,6 +3,11 @@ import csv
 import json
 from pathlib import Path
 
+try:
+    from html_safe import fill_template, html_text, json_for_script
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.html_safe import fill_template, html_text, json_for_script
+
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="es">
@@ -450,12 +455,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     const markersLayer = L.layerGroup().addTo(map);
     const markerByIndex = new Map();
-    const STORAGE_KEY = "__STORAGE_KEY__";
+    const STORAGE_KEY = __STORAGE_KEY__;
     const SERVER_ORIGIN = window.location.protocol.startsWith("http")
       ? window.location.origin
       : "http://127.0.0.1:8765";
-    const APPLY_ENDPOINT = `${SERVER_ORIGIN}__APPLY_ENDPOINT__`;
-    const NORMALIZER_HREF = "__NORMALIZER_HREF__";
+    const APPLY_ENDPOINT = SERVER_ORIGIN + __APPLY_ENDPOINT__;
+    const NORMALIZER_HREF = __NORMALIZER_HREF__;
     const savedCount = new URLSearchParams(window.location.search).get("actualizado");
     if (savedCount !== null) {
       localStorage.removeItem(STORAGE_KEY);
@@ -558,8 +563,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ${edited}
         <div class="popup-description">${escapeHtml(ticket.descripcion)}</div>
         <div class="popup-actions">
-          <button type="button" onclick="window.reclamosMap.copyCoords('${escapeHtml(ticketKey(ticket))}')">Copiar coordenadas</button>
-          ${ticket.edited ? `<button type="button" onclick="window.reclamosMap.undoEdit('${escapeHtml(ticketKey(ticket))}')">Revertir punto</button>` : ""}
+          <button type="button" data-action="copyCoords" data-ticket="${escapeHtml(ticketKey(ticket))}">Copiar coordenadas</button>
+          ${ticket.edited ? `<button type="button" data-action="undoEdit" data-ticket="${escapeHtml(ticketKey(ticket))}">Revertir punto</button>` : ""}
         </div>
       </div>`;
     }
@@ -834,20 +839,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         .catch(() => postWithXhr());
     }
 
-    function submitCorrectionsForm(rows) {
-      const form = document.createElement("form");
-      form.method = "POST";
-      form.action = APPLY_ENDPOINT;
-      form.style.display = "none";
-      const input = document.createElement("input");
-      input.type = "hidden";
-      input.name = "corrections";
-      input.value = JSON.stringify(rows);
-      form.appendChild(input);
-      document.body.appendChild(form);
-      form.submit();
-    }
-
     async function applyCorrectionsToFiles() {
       const rows = correctionsRows();
       if (!rows.length) {
@@ -881,8 +872,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         applyFilters({ fit: false });
         setEditStatus(`CSV y KMZ actualizados: ${payload.updated} puntos.`, "ok");
       } catch (error) {
-        setEditStatus("Reintentando con envio directo al servidor...", "");
-        submitCorrectionsForm(rows);
+        setEditStatus(`No se pudieron guardar las correcciones: ${error.message}. Siguen guardadas en este navegador.`, "error");
       } finally {
         button.disabled = false;
       }
@@ -948,6 +938,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       exportCorrectionsCsv,
       exportCorrectionsGeoJson
     };
+
+    document.addEventListener("click", event => {
+      const target = event.target && event.target.closest ? event.target.closest("[data-action]") : null;
+      if (!target || target.disabled) return;
+      const handler = window.reclamosMap[target.dataset.action];
+      if (typeof handler === "function") handler(target.dataset.ticket, target);
+    }, true);
+    document.addEventListener("input", event => {
+      const target = event.target;
+      if (!target || !target.dataset || !target.dataset.inputAction) return;
+      const handler = window.reclamosMap[target.dataset.inputAction];
+      if (typeof handler === "function") handler(target.dataset.ticket, target.value);
+    });
 
     applyStoredCorrections();
     populateControls();
@@ -1028,13 +1031,15 @@ def build_map(
         "callNeighborCount": len(call_neighbor_keys),
         "callNeighborOnMap": sum(1 for ticket in tickets if ticket["requiereLlamarVecino"]),
     }
-    html = (
-        HTML_TEMPLATE
-        .replace("__DATA__", json.dumps(tickets, ensure_ascii=False))
-        .replace("__SUMMARY__", json.dumps(summary, ensure_ascii=False))
-        .replace("__APPLY_ENDPOINT__", apply_endpoint)
-        .replace("__STORAGE_KEY__", storage_key)
-        .replace("__NORMALIZER_HREF__", normalizer_href)
+    html = fill_template(
+        HTML_TEMPLATE,
+        {
+            "DATA": json_for_script(tickets),
+            "SUMMARY": json_for_script(summary),
+            "APPLY_ENDPOINT": json_for_script(apply_endpoint),
+            "STORAGE_KEY": json_for_script(storage_key),
+            "NORMALIZER_HREF": json_for_script(normalizer_href),
+        },
     )
     output_path = Path(output_html)
     output_path.parent.mkdir(parents=True, exist_ok=True)

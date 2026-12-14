@@ -3,6 +3,11 @@ import csv
 import json
 from pathlib import Path
 
+try:
+    from html_safe import fill_template, html_text, json_for_script
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.html_safe import fill_template, html_text, json_for_script
+
 
 HTML_TEMPLATE = """<!DOCTYPE html>
 <html lang="es">
@@ -131,9 +136,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
   <script>
     const TICKETS = __DATA__;
-    const GEOCODE_ENDPOINT = "http://127.0.0.1:8765/api/test-geocode";
-    const APPLY_ENDPOINT = "http://127.0.0.1:8765/api/apply-corrections";
-    const REVERSE_ENDPOINT = "http://127.0.0.1:8765/api/reverse-geocode";
+    const API_ORIGIN = window.location.protocol.startsWith("http")
+      ? window.location.origin
+      : "http://127.0.0.1:8765";
+    const GEOCODE_ENDPOINT = API_ORIGIN + "/api/test-geocode";
+    const APPLY_ENDPOINT = API_ORIGIN + "/api/apply-corrections";
+    const REVERSE_ENDPOINT = API_ORIGIN + "/api/reverse-geocode";
     const map = L.map("map", { preferCanvas: true }).setView([-27.45, -58.99], 12);
     L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
       maxZoom: 19,
@@ -342,12 +350,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <label class="label" for="reference-${escapeHtml(row.ticket)}">Direccion de referencia:</label>
           <input id="reference-${escapeHtml(row.ticket)}" class="reference-input" type="text"
             value="${escapeHtml(row.referenceAddress || row.direccion_corregida || row.direccion || "")}"
-            oninput="window.geoControl.updateReference('${escapeHtml(row.ticket)}', this.value)" />
+            data-input-action="updateReference" data-ticket="${escapeHtml(row.ticket)}" />
         </div>
         <div class="popup-actions">
-          <button class="move-button" type="button" onclick="window.geoControl.enableMove('${escapeHtml(row.ticket)}')">Mover punto</button>
-          <button class="test-button" type="button" onclick="window.geoControl.testReference('${escapeHtml(row.ticket)}', this)">Buscar/probar ubicacion</button>
-          <button class="save-button" type="button" onclick="window.geoControl.saveTicket('${escapeHtml(row.ticket)}', this)">Guardar cambios</button>
+          <button class="move-button" type="button" data-action="enableMove" data-ticket="${escapeHtml(row.ticket)}">Mover punto</button>
+          <button class="test-button" type="button" data-action="testReference" data-ticket="${escapeHtml(row.ticket)}">Buscar/probar ubicacion</button>
+          <button class="save-button" type="button" data-action="saveTicket" data-ticket="${escapeHtml(row.ticket)}">Guardar cambios</button>
         </div>
       </div>`;
     }
@@ -459,6 +467,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (event.key === "Enter") searchAddressOnMap();
     });
     window.geoControl = { updateReference, enableMove, testReference, saveTicket };
+
+    document.addEventListener("click", event => {
+      const target = event.target && event.target.closest ? event.target.closest("[data-action]") : null;
+      if (!target || target.disabled) return;
+      const handler = window.geoControl[target.dataset.action];
+      if (typeof handler === "function") handler(target.dataset.ticket, target);
+    }, true);
+    document.addEventListener("input", event => {
+      const target = event.target;
+      if (!target || !target.dataset || !target.dataset.inputAction) return;
+      const handler = window.geoControl[target.dataset.inputAction];
+      if (typeof handler === "function") handler(target.dataset.ticket, target.value);
+    });
     addOptions();
     render();
   </script>
@@ -502,7 +523,7 @@ def build_map(input_csv, output_html):
     output_path = Path(output_html)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
-        HTML_TEMPLATE.replace("__DATA__", json.dumps(tickets, ensure_ascii=False)),
+        fill_template(HTML_TEMPLATE, {"DATA": json_for_script(tickets)}),
         encoding="utf-8",
     )
     return {"tickets": len(tickets), "output": str(output_path)}

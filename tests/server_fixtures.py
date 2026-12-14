@@ -7,6 +7,7 @@ coordenadas son inventados. Cada prueba trabaja en una carpeta temporal propia.
 import csv
 import http.client
 import json
+import logging
 import sys
 import tempfile
 import threading
@@ -222,6 +223,12 @@ class ServerSandbox:
             self.server.server_close()
         for name, value in self._saved.items():
             setattr(EditHandler, name, value)
+        root_logger = logging.getLogger()
+        for handler in list(root_logger.handlers):
+            filename = getattr(handler, "baseFilename", "")
+            if filename and Path(filename).resolve().is_relative_to(self.root.resolve()):
+                root_logger.removeHandler(handler)
+                handler.close()
         self.temp.cleanup()
 
     @property

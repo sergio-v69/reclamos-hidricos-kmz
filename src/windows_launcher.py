@@ -12,7 +12,7 @@ import tkinter as tk
 from tkinter import messagebox
 import webbrowser
 
-from edit_server import EditHandler
+from edit_server import EditHandler, prepare_server
 
 
 APP_TITLE = "Reclamos Hidricos"
@@ -161,6 +161,7 @@ class Launcher:
         configure_handler(paths)
         handler = partial(EditHandler, directory=str(paths["serve_dir"]))
         self.server = ThreadingHTTPServer((self.host, self.port), handler)
+        prepare_server(self.server, backup_root=self.data_dir / "respaldos", log_dir=self.base_dir / "logs")
         self.server_thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.server_thread.start()
         logging.info("Servidor iniciado en %s con datos en %s", self.url, self.data_dir)

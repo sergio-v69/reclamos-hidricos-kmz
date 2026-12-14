@@ -2,11 +2,15 @@ import argparse
 import csv
 from argparse import Namespace
 from functools import partial
+import hmac
 import json
 import logging
+import logging.handlers
+import os
+import secrets
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import unquote, urlsplit
 
 from address_correction_geocoder import (
     geocode_corrected_addresses,
@@ -31,7 +35,67 @@ from ml_location_approval import (
 from ml_geolocation import run as run_ml_geolocation
 
 
+MAX_BODY_BYTES = 5 * 1024 * 1024
+SOCKET_TIMEOUT_SECONDS = 30
+GENERIC_ERROR = "Error interno del servidor. El detalle quedo registrado en logs/servidor.log."
+FILE_IN_USE_ERROR = (
+    "No se pudo escribir un archivo porque esta abierto en otro programa (por ejemplo Excel). "
+    "Cierrelo y vuelva a intentar."
+)
+TOKEN_HEADER = "X-Token"
+
+# Se inserta en cada pagina HTML que sirve el servidor. Agrega el token de la sesion a los
+# pedidos fetch y XMLHttpRequest que la pagina hace a /api/ en el mismo servidor.
+TOKEN_SCRIPT = """<meta name="api-token" content="{token}">
+<script>
+(function () {{
+  var token = "{token}";
+  function needsToken(url) {{
+    try {{
+      var parsed = new URL(url, window.location.href);
+      return parsed.origin === window.location.origin && parsed.pathname.indexOf("/api/") === 0;
+    }} catch (error) {{
+      return false;
+    }}
+  }}
+  if (window.fetch) {{
+    var originalFetch = window.fetch;
+    window.fetch = function (input, init) {{
+      var url = typeof input === "string" ? input : (input && input.url) || "";
+      if (needsToken(url)) {{
+        init = init || {{}};
+        var headers = new Headers(init.headers || (typeof input === "string" ? undefined : input.headers));
+        headers.set("{header}", token);
+        init.headers = headers;
+      }}
+      return originalFetch.call(this, input, init);
+    }};
+  }}
+  var originalOpen = XMLHttpRequest.prototype.open;
+  var originalSend = XMLHttpRequest.prototype.send;
+  XMLHttpRequest.prototype.open = function (method, url) {{
+    this._apiNeedsToken = needsToken(url);
+    return originalOpen.apply(this, arguments);
+  }};
+  XMLHttpRequest.prototype.send = function () {{
+    if (this._apiNeedsToken) this.setRequestHeader("{header}", token);
+    return originalSend.apply(this, arguments);
+  }};
+}})();
+</script>
+"""
+
+
+class RequestRejected(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
 class EditHandler(SimpleHTTPRequestHandler):
+    timeout = SOCKET_TIMEOUT_SECONDS
+    api_token = None
     csv_path = None
     kmz_path = None
     html_path = None
@@ -62,57 +126,142 @@ class EditHandler(SimpleHTTPRequestHandler):
             message_format % args,
         )
 
+    API_ROUTES = {
+        "/api/apply-corrections": "handle_apply_corrections",
+        "/api/apply-period-corrections": "handle_apply_period_corrections",
+        "/api/period-address-corrections": "handle_period_address_corrections",
+        "/api/geocode-period-corrected-addresses": "handle_geocode_period_corrected_addresses",
+        "/api/address-corrections": "handle_address_corrections",
+        "/api/geocode-corrected-addresses": "handle_geocode_corrected_addresses",
+        "/api/test-geocode": "handle_test_geocode",
+        "/api/approve-ml-location": "handle_approve_ml_location",
+        "/api/mark-ml-neighbor-call": "handle_mark_ml_neighbor_call",
+        "/api/reverse-geocode": "handle_reverse_geocode",
+        "/api/retrain-ml": "handle_retrain_ml",
+        "/api/check-geolocation-quality": "handle_check_geolocation_quality",
+    }
+
+    def allowed_hosts(self):
+        port = self.server.server_address[1]
+        return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def check_host(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host not in self.allowed_hosts():
+            raise RequestRejected(403, "Acceso no permitido: abra la pagina desde http://127.0.0.1 en esta PC.")
+
+    def check_api_request(self):
+        self.check_host()
+        origin = self.headers.get("Origin")
+        if origin is not None and origin.strip().lower() not in {f"http://{host}" for host in self.allowed_hosts()}:
+            raise RequestRejected(403, "Pedido rechazado: viene de otra pagina o de un archivo abierto fuera del servidor.")
+        content_type = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if content_type != "application/json":
+            raise RequestRejected(415, "El servidor solo acepta pedidos en formato JSON.")
+        expected = self.api_token or ""
+        received = self.headers.get(TOKEN_HEADER) or ""
+        if not expected or not hmac.compare_digest(received.encode("utf-8"), expected.encode("utf-8")):
+            raise RequestRejected(
+                403,
+                "La sesion de la pagina vencio o no es valida. Recargue la pagina (F5) y vuelva a intentar.",
+            )
+
+    def do_GET(self):
+        try:
+            self.check_host()
+        except RequestRejected as exc:
+            self.send_error(exc.status, exc.message)
+            return
+        if self.serve_html_with_token():
+            return
+        super().do_GET()
+
+    def do_HEAD(self):
+        try:
+            self.check_host()
+        except RequestRejected as exc:
+            self.send_error(exc.status, exc.message)
+            return
+        super().do_HEAD()
+
+    def serve_html_with_token(self):
+        path = unquote(urlsplit(self.path).path)
+        local = Path(self.translate_path(path))
+        if local.is_dir():
+            local = local / "index.html"
+        if local.suffix.lower() not in {".html", ".htm"} or not local.is_file():
+            return False
+        text = local.read_text(encoding="utf-8", errors="replace")
+        body = inject_token(text, self.api_token or "").encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.end_headers()
+        self.wfile.write(body)
+        return True
+
     def do_POST(self):
-        if self.path == "/api/apply-corrections":
-            self.handle_apply_corrections()
+        handler_name = self.API_ROUTES.get(urlsplit(self.path).path)
+        try:
+            if handler_name is None:
+                self.check_host()
+                raise RequestRejected(404, "No encontrado")
+            self.check_api_request()
+            self._payload = self.read_body()
+        except RequestRejected as exc:
+            self.discard_body()
+            self.send_json({"ok": False, "error": exc.message}, status=exc.status)
             return
-        if self.path == "/api/apply-period-corrections":
-            self.handle_apply_period_corrections()
-            return
-        if self.path == "/api/period-address-corrections":
-            self.handle_period_address_corrections()
-            return
-        if self.path == "/api/geocode-period-corrected-addresses":
-            self.handle_geocode_period_corrected_addresses()
-            return
-        if self.path == "/api/address-corrections":
-            self.handle_address_corrections()
-            return
-        if self.path == "/api/geocode-corrected-addresses":
-            self.handle_geocode_corrected_addresses()
-            return
-        if self.path == "/api/test-geocode":
-            self.handle_test_geocode()
-            return
-        if self.path == "/api/approve-ml-location":
-            self.handle_approve_ml_location()
-            return
-        if self.path == "/api/mark-ml-neighbor-call":
-            self.handle_mark_ml_neighbor_call()
-            return
-        if self.path == "/api/reverse-geocode":
-            self.handle_reverse_geocode()
-            return
-        if self.path == "/api/retrain-ml":
-            self.handle_retrain_ml()
-            return
-        if self.path == "/api/check-geolocation-quality":
-            self.handle_check_geolocation_quality()
-            return
-        self.send_error(404, "No encontrado")
+        getattr(self, handler_name)()
+
+    def discard_body(self):
+        self.close_connection = True
+
+    def read_body(self):
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None:
+            raise RequestRejected(411, "Falta el largo del pedido (Content-Length).")
+        try:
+            length = int(raw_length)
+        except ValueError:
+            raise RequestRejected(400, "Largo del pedido invalido.") from None
+        if length < 0:
+            raise RequestRejected(400, "Largo del pedido invalido.")
+        if length > MAX_BODY_BYTES:
+            raise RequestRejected(413, "El pedido es demasiado grande (maximo 5 MB).")
+        body = self.rfile.read(length) if length else b""
+        if not body.strip():
+            return {}
+        try:
+            payload = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise RequestRejected(400, "El pedido no es JSON valido.") from None
+        if not isinstance(payload, dict):
+            raise RequestRejected(400, "El pedido debe ser un objeto JSON.")
+        return payload
 
     def read_payload(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length).decode("utf-8")
-        content_type = self.headers.get("Content-Type", "")
-        if "application/x-www-form-urlencoded" in content_type:
-            form = parse_qs(body)
-            return {"corrections": json.loads(form.get("corrections", ["[]"])[0])}, True
-        return json.loads(body), False
+        return self._payload
+
+    def send_error_json(self, exc):
+        if isinstance(exc, PermissionError):
+            logging.warning("Archivo en uso en %s: %s", self.path, exc)
+            self.send_json({"ok": False, "error": FILE_IN_USE_ERROR}, status=409)
+            return
+        if isinstance(exc, (ValueError, KeyError)) and not isinstance(exc, OSError):
+            logging.info("Pedido rechazado en %s: %s", self.path, exc)
+            message = str(exc) if isinstance(exc, ValueError) else f"Falta el dato {exc}."
+            self.send_json({"ok": False, "error": message}, status=400)
+            return
+        logging.error("Error en %s", self.path, exc_info=(type(exc), exc, exc.__traceback__))
+        self.send_json({"ok": False, "error": GENERIC_ERROR}, status=500)
 
     def handle_apply_corrections(self):
         try:
-            payload, wants_redirect = self.read_payload()
+            payload = self.read_payload()
             corrections = payload.get("corrections", [])
             if not isinstance(corrections, list):
                 raise ValueError("El campo corrections debe ser una lista.")
@@ -125,16 +274,13 @@ class EditHandler(SimpleHTTPRequestHandler):
                 raise ValueError(
                     "No se encontro ningun ticket para actualizar. Recargue el mapa y vuelva a intentar."
                 )
-            if wants_redirect:
-                self.redirect(f"/mapa_reclamos_interactivo_copia.html?actualizado={visible_updated}")
-                return
             self.send_json({"ok": True, **result, "updated": visible_updated, "copy_updated": copy_result["updated"]})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_apply_period_corrections(self):
         try:
-            payload, wants_redirect = self.read_payload()
+            payload = self.read_payload()
             corrections = payload.get("corrections", [])
             if not isinstance(corrections, list):
                 raise ValueError("El campo corrections debe ser una lista.")
@@ -168,11 +314,6 @@ class EditHandler(SimpleHTTPRequestHandler):
                 raise ValueError(
                     "No se encontro ningun ticket del periodo para actualizar. Recargue el mapa."
                 )
-            if wants_redirect:
-                self.redirect(
-                    f"/mapa_reclamos_desde_2026-05-01.html?actualizado={period_result['updated']}"
-                )
-                return
             self.send_json(
                 {
                     "ok": True,
@@ -182,7 +323,7 @@ class EditHandler(SimpleHTTPRequestHandler):
                 }
             )
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     @classmethod
     def build_period_normalizer(cls):
@@ -224,7 +365,7 @@ class EditHandler(SimpleHTTPRequestHandler):
 
     def handle_period_address_corrections(self):
         try:
-            payload, wants_redirect = self.read_payload()
+            payload = self.read_payload()
             result = save_address_corrections(
                 self.period_corrections_path,
                 payload.get("corrections", []),
@@ -237,18 +378,13 @@ class EditHandler(SimpleHTTPRequestHandler):
                 load_address_corrections(self.period_corrections_path),
             )
             self.build_period_normalizer()
-            if wants_redirect:
-                self.redirect(
-                    f"/normalizador_desde_2026-05-01.html?guardadas={result['saved']}"
-                )
-                return
             self.send_json({"ok": True, **result, **call_result})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_geocode_period_corrected_addresses(self):
         try:
-            payload, wants_redirect = self.read_payload()
+            payload = self.read_payload()
             save_address_corrections(
                 self.period_corrections_path,
                 payload.get("corrections", []),
@@ -301,11 +437,6 @@ class EditHandler(SimpleHTTPRequestHandler):
                 "/normalizador_desde_2026-05-01.html",
             )
             self.build_period_normalizer()
-            if wants_redirect:
-                self.redirect(
-                    f"/normalizador_desde_2026-05-01.html?geolocalizadas={result['updated']}"
-                )
-                return
             self.send_json(
                 {
                     "ok": True,
@@ -314,24 +445,21 @@ class EditHandler(SimpleHTTPRequestHandler):
                 }
             )
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_address_corrections(self):
         try:
-            payload, wants_redirect = self.read_payload()
+            payload = self.read_payload()
             result = save_address_corrections(self.address_corrections_path, payload.get("corrections", []))
             call_result = refresh_needs_call_csv(self.copy_csv_path, self.call_csv_path, self.address_corrections_path)
             build_normalizer(self.unresolved_csv_path, self.address_corrections_path, self.normalizer_html_path)
-            if wants_redirect:
-                self.redirect(f"/normalizador_direcciones.html?guardadas={result['saved']}")
-                return
             self.send_json({"ok": True, **result, **call_result})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_geocode_corrected_addresses(self):
         try:
-            payload, wants_redirect = self.read_payload()
+            payload = self.read_payload()
             save_address_corrections(self.address_corrections_path, payload.get("corrections", []))
             result = geocode_corrected_addresses(
                 self.copy_csv_path,
@@ -343,26 +471,21 @@ class EditHandler(SimpleHTTPRequestHandler):
                 self.geocode_cache_path,
             )
             build_normalizer(self.unresolved_csv_path, self.address_corrections_path, self.normalizer_html_path)
-            if wants_redirect:
-                self.redirect(
-                    f"/normalizador_direcciones.html?geolocalizadas={result['updated']}&pendientes={result['unresolved']}"
-                )
-                return
             self.send_json({"ok": True, **result})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_test_geocode(self):
         try:
-            payload, _wants_redirect = self.read_payload()
+            payload = self.read_payload()
             result = test_geocode_address(payload.get("address", ""), self.geocode_cache_path)
             self.send_json({"ok": True, **result})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_approve_ml_location(self):
         try:
-            payload, _wants_redirect = self.read_payload()
+            payload = self.read_payload()
             ticket = str(payload.get("ticket") or "").strip()
             lat = float(payload.get("lat"))
             lng = float(payload.get("lng"))
@@ -407,22 +530,22 @@ class EditHandler(SimpleHTTPRequestHandler):
                 }
             )
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_reverse_geocode(self):
         try:
-            payload, _wants_redirect = self.read_payload()
+            payload = self.read_payload()
             lat = float(payload.get("lat"))
             lng = float(payload.get("lng"))
             if not (-27.55 <= lat <= -27.30 and -59.10 <= lng <= -58.85):
                 raise ValueError("La coordenada queda fuera del area esperada.")
             self.send_json({"ok": True, **reverse_geocode(lat, lng)})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_retrain_ml(self):
         try:
-            _payload, _wants_redirect = self.read_payload()
+            payload = self.read_payload()
             report = run_ml_geolocation(
                 Namespace(
                     source_csv=str(self.copy_csv_path),
@@ -445,11 +568,11 @@ class EditHandler(SimpleHTTPRequestHandler):
             map_result = build_ml_review_map(self.ml_predictions_path, self.ml_map_html_path)
             self.send_json({"ok": True, **report, **map_result})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_check_geolocation_quality(self):
         try:
-            _payload, _wants_redirect = self.read_payload()
+            payload = self.read_payload()
             suspicious_csv = self.copy_csv_path.parent / "reclamos_para_chequear_geolocalizacion.csv"
             all_review_csv = self.copy_csv_path.parent / "reclamos_todos_para_revision_geolocalizacion.csv"
             summary_json = self.copy_csv_path.parent / "resumen_chequeo_geolocalizacion.json"
@@ -474,11 +597,11 @@ class EditHandler(SimpleHTTPRequestHandler):
             )
             self.send_json({"ok": True, **result})
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
+            self.send_error_json(exc)
 
     def handle_mark_ml_neighbor_call(self):
         try:
-            payload, _wants_redirect = self.read_payload()
+            payload = self.read_payload()
             ticket = str(payload.get("ticket") or "").strip()
             mark_for_neighbor_call(self.address_corrections_path, payload)
             call_result = refresh_needs_call_csv(
@@ -503,50 +626,59 @@ class EditHandler(SimpleHTTPRequestHandler):
                 }
             )
         except Exception as exc:
-            self.send_json({"ok": False, "error": str(exc)}, status=500)
-
-    def redirect(self, location):
-        self.send_response(303)
-        self.send_header("Location", location)
-        self.end_headers()
-
-    def do_OPTIONS(self):
-        if self.path not in {
-            "/api/apply-corrections",
-            "/api/apply-period-corrections",
-            "/api/period-address-corrections",
-            "/api/geocode-period-corrected-addresses",
-            "/api/address-corrections",
-            "/api/geocode-corrected-addresses",
-            "/api/test-geocode",
-            "/api/approve-ml-location",
-            "/api/mark-ml-neighbor-call",
-            "/api/reverse-geocode",
-            "/api/retrain-ml",
-            "/api/check-geolocation-quality",
-        }:
-            self.send_error(404, "No encontrado")
-            return
-        self.send_response(204)
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
-        self.end_headers()
+            self.send_error_json(exc)
 
     def send_json(self, payload, status=200):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def inject_token(html_text, token):
+    snippet = TOKEN_SCRIPT.format(token=token, header=TOKEN_HEADER)
+    lower = html_text.lower()
+    index = lower.find("<head>")
+    if index == -1:
+        return snippet + html_text
+    index += len("<head>")
+    return html_text[:index] + "\n" + snippet + html_text[index:]
+
+
+def configure_file_logging(log_dir):
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = (log_dir / "servidor.log").resolve()
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if getattr(handler, "baseFilename", None) == str(log_path):
+            return log_path
+    handler = logging.handlers.RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
+    handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+    root.addHandler(handler)
+    if root.level > logging.INFO or root.level == logging.NOTSET:
+        root.setLevel(logging.INFO)
+    return log_path
+
+
+def prepare_server(server, backup_root=None, log_dir=None):
+    """Prepara la sesion: token nuevo en cada arranque y registro de errores en archivo."""
+    EditHandler.api_token = secrets.token_urlsafe(32)
+    if log_dir is not None:
+        configure_file_logging(log_dir)
+    return server
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="Sirve el mapa editable y guarda correcciones en CSV/KMZ.")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--log-dir", default="../logs")
+    parser.add_argument("--backup-dir", default="../outputs/respaldos")
     parser.add_argument("--serve-dir", default="../outputs")
     parser.add_argument("--csv", default="../outputs/reclamos_hidricos_geolocalizados.csv")
     parser.add_argument("--kmz", default="../outputs/reclamos_hidricos_geolocalizados.kmz")
@@ -622,7 +754,10 @@ def main():
         EditHandler.refresh_period_outputs()
 
     handler = partial(EditHandler, directory=str(serve_dir))
+    if args.host not in {"127.0.0.1", "localhost"}:
+        raise SystemExit("Por seguridad el servidor solo escucha en 127.0.0.1 (esta PC).")
     server = ThreadingHTTPServer((args.host, args.port), handler)
+    prepare_server(server, backup_root=Path(args.backup_dir).resolve(), log_dir=Path(args.log_dir).resolve())
     print(f"Mapa editable en http://{args.host}:{args.port}/mapa_reclamos_interactivo.html")
     print(f"CSV: {EditHandler.csv_path}")
     print(f"KMZ: {EditHandler.kmz_path}")
