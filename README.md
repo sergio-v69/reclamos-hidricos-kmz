@@ -86,7 +86,7 @@ Para que el boton `Actualizar CSV/KMZ` escriba en disco, inicia el servidor edit
 python src/edit_server.py
 ```
 
-Luego abre `http://127.0.0.1:8765/mapa_reclamos_interactivo.html`. Al presionar `Actualizar CSV/KMZ`, el servidor aplica las correcciones guardadas al CSV y regenera el KMZ.
+Luego abre `http://127.0.0.1:18765/mapa_reclamos_interactivo.html`. Al presionar `Actualizar CSV/KMZ`, el servidor aplica las correcciones guardadas al CSV y regenera el KMZ.
 
 ## Servidor de edicion: seguridad y respaldos
 

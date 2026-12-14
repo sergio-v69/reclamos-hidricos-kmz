@@ -156,7 +156,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const TICKETS = __DATA__;
     const API_ORIGIN = window.location.protocol.startsWith("http")
       ? window.location.origin
-      : "http://127.0.0.1:8765";
+      : "http://127.0.0.1:18765";
     const APPROVE_ENDPOINT = API_ORIGIN + "/api/approve-ml-location";
     const CALL_ENDPOINT = API_ORIGIN + "/api/mark-ml-neighbor-call";
     const REVERSE_ENDPOINT = API_ORIGIN + "/api/reverse-geocode";

@@ -162,7 +162,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (location.protocol === "http:" || location.protocol === "https:") {
         return location.origin;
       }
-      return "http://127.0.0.1:8765";
+      return "http://127.0.0.1:18765";
     }
 
     function apiUrl(path) {
@@ -347,6 +347,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="section"><span class="label">Direccion original</span><div class="value">${escapeHtml(ticket.direccion || "")}</div></div>
         <div class="section"><span class="label">Descripcion</span><div class="value">${escapeHtml(ticket.descripcion || "")}</div></div>
         ${ticket.lat && ticket.lng ? `<div class="section"><span class="label">Ubicacion actual</span><div class="value">${escapeHtml(ticket.lat)}, ${escapeHtml(ticket.lng)} · ${escapeHtml(ticket.fuente || "")}</div></div>` : ""}
+        ${ticket.motivo_pendiente ? `<div class="section"><span class="label">Por que sigue pendiente</span><div class="value">${escapeHtml(ticket.motivo_pendiente)}</div></div>` : ""}
         ${ticket.motivo_chequeo ? `<div class="section"><span class="label">Motivo para chequear</span><div class="value">${escapeHtml(ticket.nivel_chequeo || "")} · puntaje ${escapeHtml(ticket.puntaje_chequeo || "")}<br>${escapeHtml(ticket.motivo_chequeo || "")}</div></div>` : ""}
         <div class="section"><span class="label">Consultas sugeridas</span><div class="value">${escapeHtml(ticket.consulta_sugerida || "")}</div></div>
         <div class="section"><label class="label" for="correctedAddress">Direccion corregida para geolocalizar</label><input id="correctedAddress" class="corrected-input" value="${escapeHtml(correction.correctedAddress || "")}" placeholder="Ej: Leandro N Alem 2900" readonly /></div>
@@ -929,6 +930,7 @@ def build_normalizer(
                     "puntaje_chequeo": clean_value(row.get("puntaje_chequeo")),
                     "nivel_chequeo": clean_value(row.get("nivel_chequeo")),
                     "motivo_chequeo": clean_value(row.get("motivo_chequeo")),
+                    "motivo_pendiente": clean_value(row.get("motivo_pendiente")),
                     "ticket_vecino_similar": clean_value(row.get("ticket_vecino_similar")),
                     "distancia_vecino_km": clean_value(row.get("distancia_vecino_km")),
                     "direccion_corregida": correction.get("correctedAddress", clean_value(row.get("direccion_corregida"))),

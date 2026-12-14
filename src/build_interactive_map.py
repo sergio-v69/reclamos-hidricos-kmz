@@ -463,7 +463,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const STORAGE_KEY = __STORAGE_KEY__;
     const SERVER_ORIGIN = window.location.protocol.startsWith("http")
       ? window.location.origin
-      : "http://127.0.0.1:8765";
+      : "http://127.0.0.1:18765";
     const APPLY_ENDPOINT = SERVER_ORIGIN + __APPLY_ENDPOINT__;
     const NORMALIZER_HREF = __NORMALIZER_HREF__;
     const savedCount = new URLSearchParams(window.location.search).get("actualizado");

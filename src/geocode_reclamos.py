@@ -82,6 +82,11 @@ def clean_address(address, description):
     return text
 
 
+def is_cached_error(value):
+    """Una entrada {"error": ...} es un fallo temporal (red, 429, 503): se vuelve a intentar."""
+    return isinstance(value, dict) and "error" in value
+
+
 def geocode(query, bounds):
     params = {
         "q": query,
@@ -216,13 +221,15 @@ def process(args):
             for query in candidates:
                 if not normalized_address:
                     continue
-                if query not in cache and args.no_geocode:
+                needs_query = query not in cache or is_cached_error(cache.get(query))
+                if needs_query and args.no_geocode:
                     continue
-                if query not in cache:
+                if needs_query:
                     try:
                         cache[query] = geocode(query, bounds)
                     except Exception as exc:
-                        cache[query] = {"error": str(exc)}
+                        cache.pop(query, None)
+                        print(f"Error temporal geolocalizando '{query}': {exc}")
                     save_cache(cache_path, cache)
                     time.sleep(args.delay)
                 cached = cache.get(query)

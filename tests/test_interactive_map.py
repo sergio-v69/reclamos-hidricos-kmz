@@ -81,7 +81,7 @@ class InteractiveMapTest(unittest.TestCase):
             self.assertIn("APPLY_ENDPOINT", html)
             self.assertIn("reclamos_hidricos_location_edits_v1", html)
             self.assertIn("normalizerButton", html)
-            self.assertIn("http://127.0.0.1:8765", html)
+            self.assertIn("http://127.0.0.1:18765", html)
             self.assertIn("XMLHttpRequest", html)
             self.assertIn("correcciones_ubicacion_reclamos.csv", html)
             self.assertNotIn('/[",\n', html)

@@ -360,6 +360,10 @@ def geocode_candidates(row, args, bounds, cache, network_state):
     matches = []
     for order, query in enumerate(candidate_queries(row, args.max_geocode_candidates), start=1):
         cached = cache.get(query)
+        if isinstance(cached, dict) and "error" in cached:
+            # Error temporal guardado por una version anterior: se reintenta.
+            cache.pop(query, None)
+            cached = None
         if cached is None and not args.no_geocode_network:
             if (
                 args.max_geocode_network_queries is not None
@@ -369,9 +373,11 @@ def geocode_candidates(row, args, bounds, cache, network_state):
                 break
             try:
                 cached = geocode(query, bounds)
+                cache[query] = cached
             except Exception as exc:
-                cached = {"error": str(exc)}
-            cache[query] = cached
+                cached = None
+                cache.pop(query, None)
+                print(f"Error temporal geolocalizando '{query}': {exc}")
             save_json(args.geocode_cache, cache)
             network_state["queries"] += 1
             time.sleep(args.geocode_delay)

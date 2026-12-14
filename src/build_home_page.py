@@ -264,6 +264,16 @@ HTML = """<!DOCTYPE html>
             <span class="arrow">&gt;</span>
           </a>
 
+          <a class="tool ml" href="./ml_geolocalizacion_2026-06-06/mapa_revision_predicciones_ml.html">
+            <span class="tool-icon">IA</span>
+            <span>
+              <h3>Revisar sugerencias del modelo</h3>
+              <p>Aprueba o mueve las ubicaciones que sugiere el modelo para tickets sin coordenadas, o envialos a llamar al vecino.</p>
+              <span class="meta">Sugerencias ML pendientes</span>
+            </span>
+            <span class="arrow">&gt;</span>
+          </a>
+
           <a class="tool" href="./mapa_reclamos_desde_2026-05-01.html">
             <span class="tool-icon">MAY</span>
             <span>
@@ -278,7 +288,7 @@ HTML = """<!DOCTYPE html>
             <span class="tool-icon">REV</span>
             <span>
               <h3>Revisar direcciones desde mayo</h3>
-              <p>Controla los 93 tickets del periodo, prueba direcciones y guarda ubicaciones validadas.</p>
+              <p>Controla los tickets del periodo, prueba direcciones y guarda ubicaciones validadas.</p>
               <span class="meta">Revision del periodo reciente</span>
             </span>
             <span class="arrow">&gt;</span>

@@ -45,7 +45,7 @@ Copy-Item -LiteralPath (Join-Path $workspace "outputs") -Destination (Join-Path 
 {
   "data_dir": "datos",
   "host": "127.0.0.1",
-  "port": 8765
+  "port": 18765
 }
 '@ | Set-Content -LiteralPath (Join-Path $distRoot "config.json") -Encoding UTF8
 

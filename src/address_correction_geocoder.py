@@ -360,6 +360,36 @@ def refresh_needs_call_csv(source_csv, call_csv, corrections_path):
     return write_needs_call_csv(rows, call_csv, corrections)
 
 
+def matched_location(address, cache, cache_path, bounds, delay):
+    """Busca la direccion corregida con el mismo control de coincidencia de calle que "Probar".
+
+    Devuelve (ubicacion, "") o (None, motivo). Los errores temporales no se guardan en la cache.
+    """
+    query = f"{address}, Resistencia, Chaco, Argentina"
+    cache_key = f"test-v2::{query}"
+    cached = cache.get(cache_key)
+    if cached is None or is_cached_error(cached):
+        try:
+            best, candidates = best_geocode_candidate(address, query, bounds)
+        except Exception as exc:
+            cache.pop(cache_key, None)
+            return None, f"Error temporal del servicio de mapas: {user_facing_geocode_error(exc)}"
+        cached = {"best": best, "candidates": candidates}
+        cache[cache_key] = cached
+        save_json(cache_path, cache)
+        time.sleep(delay)
+    best = cached.get("best") if isinstance(cached, dict) else None
+    if not best:
+        if isinstance(cached, dict) and cached.get("candidates"):
+            return None, "El mapa devolvio otra calle: no coincide con la direccion corregida."
+        return None, "No se encontro la direccion corregida en el mapa."
+    lat = parse_number(best.get("lat"))
+    lng = parse_number(best.get("lng"))
+    if lat is None or lng is None or not in_bounds(lat, lng, bounds):
+        return None, "La ubicacion encontrada queda fuera de Resistencia."
+    return {"lat": lat, "lng": lng}, ""
+
+
 def geocode_corrected_addresses(
     csv_path,
     kmz_path,
@@ -391,8 +421,12 @@ def geocode_corrected_addresses(
         if field not in fieldnames:
             fieldnames.append(field)
 
+    if "motivo_pendiente" not in fieldnames:
+        fieldnames.append("motivo_pendiente")
+
     updated = 0
     attempted = 0
+    pending = []
     for row in rows:
         if row.get("lat") and row.get("lng"):
             continue
@@ -401,30 +435,20 @@ def geocode_corrected_addresses(
             continue
         if correction.get("needsPrecision"):
             continue
-        row["direccion_corregida"] = correction.get("correctedAddress", "")
+        address = correction["correctedAddress"]
+        row["direccion_corregida"] = address
         row["nota_correccion"] = correction.get("note", "")
-        query = f"{correction['correctedAddress']}, Resistencia, Chaco, Argentina"
         attempted += 1
-        if is_cached_error(cache.get(query)):
-            cache.pop(query, None)
-            save_json(cache_path, cache)
-        if query not in cache:
-            try:
-                cache[query] = geocode(query, bounds)
-            except Exception as exc:
-                cache.pop(query, None)
-                print(f"No se pudo geolocalizar '{query}': {user_facing_geocode_error(exc)}")
-            save_json(cache_path, cache)
-            time.sleep(delay)
-        cached = cache.get(query)
-        if isinstance(cached, dict) and "lat" in cached:
-            lat = parse_number(cached.get("lat"))
-            lng = parse_number(cached.get("lng"))
-            if lat is not None and lng is not None and in_bounds(lat, lng, bounds):
-                row["lat"] = str(lat)
-                row["lng"] = str(lng)
-                row["fuente"] = "Direccion corregida manual"
-                updated += 1
+        found, reason = matched_location(address, cache, cache_path, bounds, delay)
+        if found:
+            row["lat"] = str(found["lat"])
+            row["lng"] = str(found["lng"])
+            row["fuente"] = "Direccion corregida manual"
+            row["motivo_pendiente"] = ""
+            updated += 1
+        else:
+            row["motivo_pendiente"] = reason
+            pending.append({"ticket": ticket_key(row), "motivo": reason})
 
     atomic_write_csv(csv_path, fieldnames, rows)
 
@@ -435,6 +459,7 @@ def geocode_corrected_addresses(
     return {
         "attempted": attempted,
         "updated": updated,
+        "pending": pending,
         "mapped": mapped,
         **call_result,
         "unresolved": unresolved,

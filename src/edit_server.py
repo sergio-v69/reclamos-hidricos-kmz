@@ -22,10 +22,12 @@ from address_correction_geocoder import (
     write_needs_call_csv,
     write_unresolved,
 )
-from apply_location_corrections import apply_corrections, generate_kmz
+from apply_location_corrections import apply_corrections, generate_kmz, validate_corrections
 from build_address_normalizer import build_normalizer
+from build_geolocated_control_map import build_map as build_control_map
 from build_interactive_map import build_map
 from build_ml_review_map import build_map as build_ml_review_map
+from build_neighbor_call_review import build_review as build_neighbor_review
 from audit_geolocation_quality import audit_quality_all
 from ml_location_approval import (
     append_approval,
@@ -45,6 +47,8 @@ FILE_IN_USE_ERROR = (
     "Cierrelo y vuelva a intentar."
 )
 TOKEN_HEADER = "X-Token"
+# Mismo puerto que usan "Iniciar servidor.bat" y el lanzador de Windows.
+DEFAULT_PORT = 18765
 WRITE_LOCK_TIMEOUT_SECONDS = 120
 BUSY_ERROR = "El servidor esta terminando otra operacion. Espere unos segundos y vuelva a intentar."
 # Un solo pedido de escritura a la vez: evita que dos guardados simultaneos se pisen.
@@ -117,6 +121,9 @@ class EditHandler(SimpleHTTPRequestHandler):
     geocode_cache_path = None
     ml_predictions_path = None
     ml_map_html_path = None
+    control_map_html_path = None
+    neighbor_review_html_path = None
+    neighbor_predictions_path = None
     ml_approvals_path = None
     ml_output_dir = None
     period_csv_path = None
@@ -298,22 +305,110 @@ class EditHandler(SimpleHTTPRequestHandler):
         logging.error("Error en %s", self.path, exc_info=(type(exc), exc, exc.__traceback__))
         self.send_json({"ok": False, "error": GENERIC_ERROR}, status=500)
 
+    # ---- Correcciones de ubicacion: una sola via para las tres bases (F3) y paginas derivadas (F2, F4)
+
+    @classmethod
+    def location_targets(cls):
+        """Bases donde vive cada ticket: la copia (base de trabajo), la original y la del periodo."""
+        targets = [("copia", cls.copy_csv_path, cls.copy_kmz_path)]
+        if cls.csv_path and cls.csv_path.exists():
+            targets.append(("original", cls.csv_path, cls.kmz_path))
+        if cls.period_csv_path and cls.period_csv_path.exists():
+            targets.append(("periodo", cls.period_csv_path, cls.period_kmz_path))
+        return targets
+
+    @classmethod
+    def apply_location_everywhere(cls, corrections, skip=()):
+        """Aplica las mismas coordenadas en todas las bases. Valida todo antes de escribir."""
+        validate_corrections(corrections)
+        updated = {}
+        for name, csv_path, kmz_path in cls.location_targets():
+            if name in skip:
+                continue
+            updated[name] = apply_corrections(csv_path, kmz_path, corrections)["updated"]
+        return updated
+
+    @classmethod
+    def newly_located_corrections(cls, before_rows, csv_path, note):
+        missing_before = {ticket_key(row) for row in before_rows if not row.get("lat") or not row.get("lng")}
+        corrections = []
+        for row in read_rows(csv_path):
+            key = ticket_key(row)
+            if key in missing_before and row.get("lat") and row.get("lng"):
+                corrections.append(
+                    {
+                        "ticket": key,
+                        "id": row.get("id"),
+                        "lat": row.get("lat"),
+                        "lng": row.get("lng"),
+                        "direccion_corregida": row.get("direccion_corregida", ""),
+                        "nota_correccion": row.get("nota_correccion", "") or note,
+                    }
+                )
+        return corrections
+
+    @classmethod
+    def refresh_pages(cls):
+        """Regenera mapas, listas y paginas que dependen de las bases despues de un cambio."""
+        if cls.csv_path and cls.csv_path.exists():
+            build_map(cls.csv_path, cls.html_path, cls.call_csv_path)
+        rows = read_rows(cls.copy_csv_path)
+        corrections = load_address_corrections(cls.address_corrections_path)
+        write_needs_call_csv(rows, cls.call_csv_path, corrections)
+        unresolved = write_unresolved(rows, cls.unresolved_csv_path, corrections)
+        build_map(cls.copy_csv_path, cls.copy_html_path, cls.call_csv_path)
+        build_normalizer(cls.unresolved_csv_path, cls.address_corrections_path, cls.normalizer_html_path)
+        if cls.period_csv_path and cls.period_csv_path.exists():
+            period_rows = read_rows(cls.period_csv_path)
+            period_corrections = load_address_corrections(cls.period_corrections_path)
+            write_unresolved(period_rows, cls.period_unresolved_csv_path, period_corrections)
+            write_needs_call_csv(period_rows, cls.period_call_csv_path, period_corrections)
+            cls.build_period_map()
+            cls.build_period_normalizer()
+        if cls.control_map_html_path:
+            build_control_map(cls.copy_csv_path, cls.control_map_html_path)
+        if cls.ml_predictions_path and cls.ml_predictions_path.exists() and cls.ml_map_html_path:
+            build_ml_review_map(cls.ml_predictions_path, cls.ml_map_html_path)
+        if cls.neighbor_review_html_path:
+            predictions = cls.neighbor_predictions_path
+            if not predictions or not predictions.exists():
+                predictions = cls.ml_predictions_path
+            build_neighbor_review(cls.call_csv_path, predictions, cls.neighbor_review_html_path)
+        return {"unresolved": unresolved}
+
+    @classmethod
+    def build_period_map(cls):
+        build_map(
+            cls.period_csv_path,
+            cls.period_html_path,
+            None,
+            "/api/apply-period-corrections",
+            "reclamos_hidricos_location_edits_desde_2026_05_01_v1",
+            "/normalizador_desde_2026-05-01.html",
+        )
+
     def handle_apply_corrections(self):
         try:
             payload = self.read_payload()
             corrections = payload.get("corrections", [])
-            if not isinstance(corrections, list):
-                raise ValueError("El campo corrections debe ser una lista.")
-            result = apply_corrections(self.csv_path, self.kmz_path, corrections)
-            build_map(self.csv_path, self.html_path, self.call_csv_path)
-            copy_result = apply_corrections(self.copy_csv_path, self.copy_kmz_path, corrections)
-            build_map(self.copy_csv_path, self.copy_html_path, self.call_csv_path)
-            visible_updated = max(result["updated"], copy_result["updated"])
-            if corrections and visible_updated == 0:
+            if not isinstance(corrections, list) or not corrections:
+                raise ValueError("No llego ninguna correccion para guardar.")
+            updated = self.apply_location_everywhere(corrections)
+            if max(updated.values()) == 0:
                 raise ValueError(
                     "No se encontro ningun ticket para actualizar. Recargue el mapa y vuelva a intentar."
                 )
-            self.send_json({"ok": True, **result, "updated": visible_updated, "copy_updated": copy_result["updated"]})
+            refresh = self.refresh_pages()
+            self.send_json(
+                {
+                    "ok": True,
+                    "updated": max(updated.get("copia", 0), updated.get("original", 0)),
+                    "copy_updated": updated.get("copia", 0),
+                    "original_updated": updated.get("original", 0),
+                    "period_updated": updated.get("periodo", 0),
+                    **refresh,
+                }
+            )
         except Exception as exc:
             self.send_error_json(exc)
 
@@ -321,44 +416,21 @@ class EditHandler(SimpleHTTPRequestHandler):
         try:
             payload = self.read_payload()
             corrections = payload.get("corrections", [])
-            if not isinstance(corrections, list):
-                raise ValueError("El campo corrections debe ser una lista.")
-
-            period_result = apply_corrections(
-                self.period_csv_path,
-                self.period_kmz_path,
-                corrections,
-            )
-            master_result = apply_corrections(
-                self.copy_csv_path,
-                self.copy_kmz_path,
-                corrections,
-            )
-            build_map(
-                self.period_csv_path,
-                self.period_html_path,
-                None,
-                "/api/apply-period-corrections",
-                "reclamos_hidricos_location_edits_desde_2026_05_01_v1",
-                "/normalizador_desde_2026-05-01.html",
-            )
-            build_map(self.copy_csv_path, self.copy_html_path, self.call_csv_path)
-            with self.period_csv_path.open("r", encoding="utf-8-sig", newline="") as file:
-                period_rows = list(csv.DictReader(file))
-            period_corrections = load_address_corrections(self.period_corrections_path)
-            write_unresolved(period_rows, self.period_unresolved_csv_path, period_corrections)
-            self.build_period_normalizer()
-
-            if corrections and period_result["updated"] == 0:
+            if not isinstance(corrections, list) or not corrections:
+                raise ValueError("No llego ninguna correccion para guardar.")
+            updated = self.apply_location_everywhere(corrections)
+            if updated.get("periodo", 0) == 0:
                 raise ValueError(
                     "No se encontro ningun ticket del periodo para actualizar. Recargue el mapa."
                 )
+            refresh = self.refresh_pages()
             self.send_json(
                 {
                     "ok": True,
-                    **period_result,
-                    "updated": period_result["updated"],
-                    "master_updated": master_result["updated"],
+                    "updated": updated.get("periodo", 0),
+                    "master_updated": updated.get("copia", 0),
+                    "original_updated": updated.get("original", 0),
+                    **refresh,
                 }
             )
         except Exception as exc:
@@ -386,20 +458,12 @@ class EditHandler(SimpleHTTPRequestHandler):
 
     @classmethod
     def refresh_period_outputs(cls):
-        with cls.period_csv_path.open("r", encoding="utf-8-sig", newline="") as file:
-            period_rows = list(csv.DictReader(file))
+        period_rows = read_rows(cls.period_csv_path)
         generate_kmz(period_rows, cls.period_kmz_path)
         period_corrections = load_address_corrections(cls.period_corrections_path)
         write_unresolved(period_rows, cls.period_unresolved_csv_path, period_corrections)
         write_needs_call_csv(period_rows, cls.period_call_csv_path, period_corrections)
-        build_map(
-            cls.period_csv_path,
-            cls.period_html_path,
-            None,
-            "/api/apply-period-corrections",
-            "reclamos_hidricos_location_edits_desde_2026_05_01_v1",
-            "/normalizador_desde_2026-05-01.html",
-        )
+        cls.build_period_map()
         cls.build_period_normalizer()
 
     def handle_period_address_corrections(self):
@@ -409,10 +473,8 @@ class EditHandler(SimpleHTTPRequestHandler):
                 self.period_corrections_path,
                 payload.get("corrections", []),
             )
-            with self.period_csv_path.open("r", encoding="utf-8-sig", newline="") as file:
-                period_rows = list(csv.DictReader(file))
             call_result = write_needs_call_csv(
-                period_rows,
+                read_rows(self.period_csv_path),
                 self.period_call_csv_path,
                 load_address_corrections(self.period_corrections_path),
             )
@@ -429,14 +491,7 @@ class EditHandler(SimpleHTTPRequestHandler):
                 payload.get("corrections", []),
                 allow_empty=True,
             )
-            with self.period_csv_path.open("r", encoding="utf-8-sig", newline="") as file:
-                before_rows = list(csv.DictReader(file))
-            missing_before = {
-                str(row.get("ticket") or row.get("id") or "").replace(".0", "")
-                for row in before_rows
-                if not row.get("lat") or not row.get("lng")
-            }
-
+            before_rows = read_rows(self.period_csv_path)
             result = geocode_corrected_addresses(
                 self.period_csv_path,
                 self.period_kmz_path,
@@ -446,44 +501,12 @@ class EditHandler(SimpleHTTPRequestHandler):
                 self.period_corrections_path,
                 self.geocode_cache_path,
             )
-
-            with self.period_csv_path.open("r", encoding="utf-8-sig", newline="") as file:
-                after_rows = list(csv.DictReader(file))
-            master_corrections = []
-            for row in after_rows:
-                key = str(row.get("ticket") or row.get("id") or "").replace(".0", "")
-                if key not in missing_before or not row.get("lat") or not row.get("lng"):
-                    continue
-                master_corrections.append(
-                    {
-                        "ticket": row.get("ticket"),
-                        "id": row.get("id"),
-                        "lat": row.get("lat"),
-                        "lng": row.get("lng"),
-                        "direccion_corregida": row.get("direccion_corregida", ""),
-                        "nota_correccion": row.get("nota_correccion", ""),
-                    }
-                )
-            if master_corrections:
-                apply_corrections(self.copy_csv_path, self.copy_kmz_path, master_corrections)
-                build_map(self.copy_csv_path, self.copy_html_path, self.call_csv_path)
-
-            build_map(
-                self.period_csv_path,
-                self.period_html_path,
-                None,
-                "/api/apply-period-corrections",
-                "reclamos_hidricos_location_edits_desde_2026_05_01_v1",
-                "/normalizador_desde_2026-05-01.html",
+            located = self.newly_located_corrections(
+                before_rows, self.period_csv_path, "Geolocalizado desde direccion corregida del periodo."
             )
-            self.build_period_normalizer()
-            self.send_json(
-                {
-                    "ok": True,
-                    **result,
-                    "master_updated": len(master_corrections),
-                }
-            )
+            synced = self.apply_location_everywhere(located, skip=("periodo",)) if located else {}
+            self.refresh_pages()
+            self.send_json({"ok": True, **result, "master_updated": synced.get("copia", 0)})
         except Exception as exc:
             self.send_error_json(exc)
 
@@ -493,6 +516,8 @@ class EditHandler(SimpleHTTPRequestHandler):
             result = save_address_corrections(self.address_corrections_path, payload.get("corrections", []))
             call_result = refresh_needs_call_csv(self.copy_csv_path, self.call_csv_path, self.address_corrections_path)
             build_normalizer(self.unresolved_csv_path, self.address_corrections_path, self.normalizer_html_path)
+            if self.neighbor_review_html_path:
+                self.refresh_pages()
             self.send_json({"ok": True, **result, **call_result})
         except Exception as exc:
             self.send_error_json(exc)
@@ -501,6 +526,7 @@ class EditHandler(SimpleHTTPRequestHandler):
         try:
             payload = self.read_payload()
             save_address_corrections(self.address_corrections_path, payload.get("corrections", []), allow_empty=True)
+            before_rows = read_rows(self.copy_csv_path)
             result = geocode_corrected_addresses(
                 self.copy_csv_path,
                 self.copy_kmz_path,
@@ -510,8 +536,20 @@ class EditHandler(SimpleHTTPRequestHandler):
                 self.address_corrections_path,
                 self.geocode_cache_path,
             )
-            build_normalizer(self.unresolved_csv_path, self.address_corrections_path, self.normalizer_html_path)
-            self.send_json({"ok": True, **result})
+            located = self.newly_located_corrections(
+                before_rows, self.copy_csv_path, "Geolocalizado desde direccion corregida."
+            )
+            synced = self.apply_location_everywhere(located, skip=("copia",)) if located else {}
+            refresh = self.refresh_pages()
+            self.send_json(
+                {
+                    "ok": True,
+                    **result,
+                    **refresh,
+                    "original_updated": synced.get("original", 0),
+                    "period_updated": synced.get("periodo", 0),
+                }
+            )
         except Exception as exc:
             self.send_error_json(exc)
 
@@ -527,46 +565,35 @@ class EditHandler(SimpleHTTPRequestHandler):
         try:
             payload = self.read_payload()
             ticket = str(payload.get("ticket") or "").strip()
-            lat = float(payload.get("lat"))
-            lng = float(payload.get("lng"))
             if not ticket:
                 raise ValueError("Falta el numero de ticket.")
-            if not (-27.55 <= lat <= -27.30 and -59.10 <= lng <= -58.85):
-                raise ValueError("La coordenada queda fuera del area esperada.")
-
             reference_address = str(payload.get("reference_address") or payload.get("direccion") or "").strip()
             correction = [
                 {
                     "ticket": ticket,
-                    "lat": lat,
-                    "lng": lng,
+                    "lat": payload.get("lat"),
+                    "lng": payload.get("lng"),
                     "direccion_corregida": reference_address,
                     "nota_correccion": "Ubicacion aprobada manualmente desde mapa ML.",
                 }
             ]
-            original_result = apply_corrections(self.csv_path, self.kmz_path, correction)
-            copy_result = apply_corrections(self.copy_csv_path, self.copy_kmz_path, correction)
-            if max(original_result["updated"], copy_result["updated"]) == 0:
+            updated = self.apply_location_everywhere(correction)
+            if max(updated.values()) == 0:
                 raise ValueError("No se encontro el ticket en la base.")
-
-            build_map(self.csv_path, self.html_path, self.call_csv_path)
-            build_map(self.copy_csv_path, self.copy_html_path, self.call_csv_path)
-            with self.copy_csv_path.open("r", encoding="utf-8", newline="") as file:
-                rows = list(csv.DictReader(file))
-            corrections = load_address_corrections(self.address_corrections_path)
-            unresolved = write_unresolved(rows, self.unresolved_csv_path, corrections)
-            build_normalizer(self.unresolved_csv_path, self.address_corrections_path, self.normalizer_html_path)
-
             prediction_result = remove_prediction(self.ml_predictions_path, ticket)
-            build_ml_review_map(self.ml_predictions_path, self.ml_map_html_path)
+            if self.neighbor_predictions_path and self.neighbor_predictions_path.exists():
+                remove_prediction(self.neighbor_predictions_path, ticket)
             append_approval(self.ml_approvals_path, payload)
+            refresh = self.refresh_pages()
             self.send_json(
                 {
                     "ok": True,
                     "ticket": ticket,
-                    "updated": copy_result["updated"],
+                    "updated": updated.get("copia", 0),
+                    "original_updated": updated.get("original", 0),
+                    "period_updated": updated.get("periodo", 0),
                     "remaining_predictions": prediction_result["remaining"],
-                    "unresolved": unresolved,
+                    **refresh,
                 }
             )
         except Exception as exc:
@@ -644,25 +671,17 @@ class EditHandler(SimpleHTTPRequestHandler):
             payload = self.read_payload()
             ticket = str(payload.get("ticket") or "").strip()
             mark_for_neighbor_call(self.address_corrections_path, payload)
-            call_result = refresh_needs_call_csv(
-                self.copy_csv_path,
-                self.call_csv_path,
-                self.address_corrections_path,
-            )
-            with self.copy_csv_path.open("r", encoding="utf-8", newline="") as file:
-                rows = list(csv.DictReader(file))
-            corrections = load_address_corrections(self.address_corrections_path)
-            unresolved = write_unresolved(rows, self.unresolved_csv_path, corrections)
-            build_normalizer(self.unresolved_csv_path, self.address_corrections_path, self.normalizer_html_path)
             prediction_result = remove_prediction(self.ml_predictions_path, ticket)
-            build_ml_review_map(self.ml_predictions_path, self.ml_map_html_path)
+            refresh = self.refresh_pages()
+            call_rows = read_rows(self.call_csv_path)
             self.send_json(
                 {
                     "ok": True,
                     "ticket": ticket,
                     "remaining_predictions": prediction_result["remaining"],
-                    "unresolved": unresolved,
-                    **call_result,
+                    "call_count": len(call_rows),
+                    "call_csv": str(self.call_csv_path),
+                    **refresh,
                 }
             )
         except Exception as exc:
@@ -678,6 +697,19 @@ class EditHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
+
+
+def read_rows(path):
+    path = Path(path)
+    if not path.exists():
+        return []
+    with path.open("r", encoding="utf-8-sig", newline="") as file:
+        return list(csv.DictReader(file))
+
+
+def ticket_key(row):
+    value = str(row.get("ticket") or row.get("id") or "").strip()
+    return value[:-2] if value.endswith(".0") else value
 
 
 def inject_token(html_text, token):
@@ -723,7 +755,7 @@ def prepare_server(server, backup_root=None, log_dir=None):
 def build_parser():
     parser = argparse.ArgumentParser(description="Sirve el mapa editable y guarda correcciones en CSV/KMZ.")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
     parser.add_argument("--log-dir", default="../logs")
     parser.add_argument("--backup-dir", default="../outputs/respaldos")
     parser.add_argument("--serve-dir", default="../outputs")
@@ -763,7 +795,19 @@ def build_parser():
     )
     parser.add_argument(
         "--ml-map-html",
+        default="../outputs/ml_geolocalizacion_2026-06-06/mapa_revision_predicciones_ml.html",
+    )
+    parser.add_argument(
+        "--control-map-html",
         default="../outputs/ml_geolocalizacion_2026-06-06/mapa_control_predicciones_ml.html",
+    )
+    parser.add_argument(
+        "--neighbor-review-html",
+        default="../outputs/ml_reintento_llamar_vecino_2026-06-07/revision_llamar_vecino.html",
+    )
+    parser.add_argument(
+        "--neighbor-predictions",
+        default="../outputs/ml_reintento_llamar_vecino_2026-06-07/reintento_llamar_vecino_ml.csv",
     )
     parser.add_argument(
         "--ml-approvals",
@@ -789,6 +833,9 @@ def main():
     EditHandler.ml_predictions_path = Path(args.ml_predictions).resolve()
     EditHandler.ml_map_html_path = Path(args.ml_map_html).resolve()
     EditHandler.ml_approvals_path = Path(args.ml_approvals).resolve()
+    EditHandler.control_map_html_path = Path(args.control_map_html).resolve()
+    EditHandler.neighbor_review_html_path = Path(args.neighbor_review_html).resolve()
+    EditHandler.neighbor_predictions_path = Path(args.neighbor_predictions).resolve()
     EditHandler.ml_output_dir = EditHandler.ml_predictions_path.parent
     EditHandler.period_csv_path = Path(args.period_csv).resolve()
     EditHandler.period_kmz_path = Path(args.period_kmz).resolve()
@@ -799,6 +846,8 @@ def main():
     EditHandler.period_call_csv_path = Path(args.period_call_csv).resolve()
     if EditHandler.period_csv_path.exists():
         EditHandler.refresh_period_outputs()
+    if EditHandler.copy_csv_path.exists():
+        EditHandler.refresh_pages()
 
     handler = partial(EditHandler, directory=str(serve_dir))
     if args.host not in {"127.0.0.1", "localhost"}:

@@ -8,10 +8,10 @@ from pathlib import Path
 
 try:
     from apply_location_corrections import generate_kmz
-    from geocode_reclamos import clean_address, extract_coords, geocode, in_bounds, parse_number
+    from geocode_reclamos import clean_address, extract_coords, geocode, in_bounds, is_cached_error, parse_number
 except ModuleNotFoundError:
     from src.apply_location_corrections import generate_kmz
-    from src.geocode_reclamos import clean_address, extract_coords, geocode, in_bounds, parse_number
+    from src.geocode_reclamos import clean_address, extract_coords, geocode, in_bounds, is_cached_error, parse_number
 
 
 def load_cache(path):
@@ -184,7 +184,7 @@ def geocode_row(row, args, bounds, cache, network_state):
         return lat, lng, "Coordenadas en descripcion", "coordenadas_en_texto"
 
     for query in candidate_queries(row, args):
-        if query not in cache:
+        if query not in cache or is_cached_error(cache.get(query)):
             if args.no_network:
                 continue
             if args.max_network_queries and network_state["queries"] >= args.max_network_queries:
@@ -193,7 +193,8 @@ def geocode_row(row, args, bounds, cache, network_state):
             try:
                 cache[query] = geocode(query, bounds)
             except Exception as exc:
-                cache[query] = {"error": str(exc)}
+                cache.pop(query, None)
+                print(f"Error temporal geolocalizando '{query}': {exc}")
             save_cache(args.cache, cache)
             network_state["queries"] += 1
             time.sleep(args.delay)

@@ -17,7 +17,7 @@ from edit_server import EditHandler, prepare_server
 
 APP_TITLE = "Reclamos Hidricos"
 DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8765
+DEFAULT_PORT = 18765
 
 
 def application_dir():
@@ -59,7 +59,10 @@ def build_data_paths(data_dir):
         "normalizer_html": data_dir / "normalizador_direcciones.html",
         "geocode_cache": data_dir / "geocode_missing_copia_cache.json",
         "ml_predictions": ml_dir / "predicciones_ml_revision.csv",
-        "ml_map_html": ml_dir / "mapa_control_predicciones_ml.html",
+        "ml_map_html": ml_dir / "mapa_revision_predicciones_ml.html",
+        "control_map_html": ml_dir / "mapa_control_predicciones_ml.html",
+        "neighbor_review_html": data_dir / "ml_reintento_llamar_vecino_2026-06-07" / "revision_llamar_vecino.html",
+        "neighbor_predictions": data_dir / "ml_reintento_llamar_vecino_2026-06-07" / "reintento_llamar_vecino_ml.csv",
         "ml_approvals": ml_dir / "geolocalizaciones_ml_aprobadas.csv",
         "period_csv": data_dir / "reclamos_desde_2026-05-01.csv",
         "period_kmz": data_dir / "reclamos_desde_2026-05-01.kmz",
@@ -86,6 +89,9 @@ def configure_handler(paths):
     EditHandler.ml_predictions_path = paths["ml_predictions"]
     EditHandler.ml_map_html_path = paths["ml_map_html"]
     EditHandler.ml_approvals_path = paths["ml_approvals"]
+    EditHandler.control_map_html_path = paths["control_map_html"]
+    EditHandler.neighbor_review_html_path = paths["neighbor_review_html"]
+    EditHandler.neighbor_predictions_path = paths["neighbor_predictions"]
     EditHandler.ml_output_dir = paths["ml_predictions"].parent
     EditHandler.period_csv_path = paths["period_csv"]
     EditHandler.period_kmz_path = paths["period_kmz"]
@@ -96,6 +102,8 @@ def configure_handler(paths):
     EditHandler.period_call_csv_path = paths["period_call_csv"]
     if EditHandler.period_csv_path.exists():
         EditHandler.refresh_period_outputs()
+    if EditHandler.copy_csv_path.exists():
+        EditHandler.refresh_pages()
 
 
 def find_available_port(host, preferred_port, attempts=20):
