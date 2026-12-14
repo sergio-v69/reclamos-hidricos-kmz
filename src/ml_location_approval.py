@@ -5,6 +5,11 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
+try:
+    from safe_io import atomic_write_csv, atomic_write_text
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.safe_io import atomic_write_csv, atomic_write_text
+
 
 def normalize_key(value):
     value = str(value or "").strip()
@@ -18,10 +23,7 @@ def read_rows(path):
 
 
 def write_rows(path, rows, fieldnames):
-    with Path(path).open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
+    atomic_write_csv(path, fieldnames, rows, extrasaction="ignore")
 
 
 def remove_prediction(predictions_csv, ticket):
@@ -92,11 +94,7 @@ def mark_for_neighbor_call(corrections_path, payload):
         "needsPrecision": True,
         "updatedAt": datetime.now(timezone.utc).isoformat(),
     }
-    corrections_path.parent.mkdir(parents=True, exist_ok=True)
-    corrections_path.write_text(
-        json.dumps(corrections, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    atomic_write_text(corrections_path, json.dumps(corrections, ensure_ascii=False, indent=2))
     return corrections[ticket]
 
 

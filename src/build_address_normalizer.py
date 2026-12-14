@@ -4,6 +4,11 @@ import json
 from pathlib import Path
 
 try:
+    from safe_io import atomic_write_text
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.safe_io import atomic_write_text
+
+try:
     from html_safe import fill_template, html_text, json_for_script
 except ImportError:  # importado como src.<modulo> desde las pruebas
     from src.html_safe import fill_template, html_text, json_for_script
@@ -133,6 +138,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     const APPLY_CORRECTIONS_ENDPOINT = __APPLY_ENDPOINT__;
     const ADDRESS_ENDPOINT = __ADDRESS_ENDPOINT__;
     const GEOCODE_ENDPOINT = __GEOCODE_ENDPOINT__;
+    let discardedDrafts = [];
     let corrections = loadCorrections();
     let reviewedTickets = loadReviewedTickets();
     let currentKey = TICKETS[0] ? ticketKey(TICKETS[0]) : "";
@@ -163,13 +169,48 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return `${apiBase()}${path}`;
     }
 
+    function sameCorrection(a, b) {
+      return String(a?.correctedAddress || "") === String(b?.correctedAddress || "")
+        && String(a?.note || "") === String(b?.note || "")
+        && !!a?.needsPrecision === !!b?.needsPrecision;
+    }
+
+    // Lo guardado en el servidor manda. Del borrador de este navegador solo se conservan
+    // los tickets que el servidor todavia no tiene; si alguno difiere, se avisa.
     function loadCorrections() {
+      let stored = {};
       try {
-        const stored = window.localStorage ? JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") : {};
-        return { ...INITIAL_CORRECTIONS, ...stored };
+        stored = window.localStorage ? JSON.parse(localStorage.getItem(STORAGE_KEY) || "{}") : {};
       } catch (error) {
-        return { ...INITIAL_CORRECTIONS };
+        stored = {};
       }
+      discardedDrafts = Object.keys(stored).filter(key =>
+        INITIAL_CORRECTIONS[key] && !sameCorrection(stored[key], INITIAL_CORRECTIONS[key])
+      );
+      return { ...stored, ...INITIAL_CORRECTIONS };
+    }
+
+    const DELETED_STORAGE_KEY = `${STORAGE_KEY}_borrados`;
+    function loadDeletedKeys() {
+      try {
+        const saved = window.localStorage ? JSON.parse(localStorage.getItem(DELETED_STORAGE_KEY) || "[]") : [];
+        return new Set(saved.filter(key => INITIAL_CORRECTIONS[key]));
+      } catch (error) {
+        return new Set();
+      }
+    }
+    let deletedKeys = loadDeletedKeys();
+    function persistDeletedKeys() {
+      try {
+        if (window.localStorage) localStorage.setItem(DELETED_STORAGE_KEY, JSON.stringify([...deletedKeys]));
+      } catch (error) {
+        console.warn("No se pudo guardar la lista de borrados", error);
+      }
+    }
+    function correctionPayload() {
+      const rows = correctionRows().filter(item => !deletedKeys.has(ticketKey(item)));
+      const deletes = [...deletedKeys].map(key => ({ ticket: key, delete: true }));
+      return rows.concat(deletes);
     }
 
     function loadReviewedTickets() {
@@ -240,6 +281,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       };
       if (!corrections[currentKey].correctedAddress && !corrections[currentKey].note && !corrections[currentKey].needsPrecision) {
         delete corrections[currentKey];
+      } else if (deletedKeys.delete(currentKey)) {
+        persistDeletedKeys();
       }
       persistLocal();
       if (rerenderList) renderList();
@@ -353,6 +396,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         });
       }
       document.getElementById("clearCurrent").addEventListener("click", () => {
+        if (INITIAL_CORRECTIONS[currentKey]) {
+          if (!confirm("Borrar la correccion guardada de este ticket? Se borra del servidor al presionar Guardar correcciones.")) return;
+          deletedKeys.add(currentKey);
+          persistDeletedKeys();
+        }
         delete corrections[currentKey];
         persistLocal();
         renderEditor();
@@ -704,7 +752,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       button.disabled = true;
       setEditorStatus("Guardando en CSV de llamados y quitando de la lista...", "");
       const request = new XMLHttpRequest();
-      request.open("POST", apiUrl("/api/address-corrections"), true);
+      request.open("POST", apiUrl(ADDRESS_ENDPOINT), true);
       request.setRequestHeader("Content-Type", "application/json;charset=UTF-8");
       request.timeout = 30000;
       request.onload = () => {
@@ -734,7 +782,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         button.disabled = false;
         setEditorStatus("El guardado del llamado tardo demasiado.", "error");
       };
-      request.send(JSON.stringify({ corrections: correctionRows() }));
+      request.send(JSON.stringify({ corrections: [corrections[currentKey]] }));
     }
 
     function updateCounts() {
@@ -748,7 +796,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     async function sendAllCorrections(endpoint, buttonId, timeout, resultQuery) {
       updateCurrentFromInputs({ rerenderList: true });
-      const rows = correctionRows();
+      const rows = correctionPayload();
       if (!rows.length) {
         alert("No hay direcciones corregidas para guardar.");
         return;
@@ -758,6 +806,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       setEditorStatus("Enviando al servidor...", "");
       try {
         const result = await postJson(endpoint, { corrections: rows }, timeout);
+        deletedKeys = new Set();
+        persistDeletedKeys();
         window.location.href = `${window.location.pathname}?${resultQuery(result)}`;
       } catch (error) {
         setEditorStatus(`No se pudo guardar: ${error.message}`, "error");
@@ -815,6 +865,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
     renderList();
     renderEditor();
+    if (discardedDrafts.length) {
+      setEditorStatus(
+        `Aviso: ${discardedDrafts.length} borrador(es) de este navegador eran distintos de lo guardado en el servidor ` +
+        `y se reemplazaron por la version del servidor (tickets ${discardedDrafts.slice(0, 10).join(", ")}).`,
+        "error"
+      );
+      persistLocal();
+    }
   </script>
 </body>
 </html>
@@ -906,7 +964,7 @@ def build_normalizer(
     )
     output_path = Path(output_html)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(html, encoding="utf-8")
+    atomic_write_text(output_path, html)
     print(json.dumps({"tickets": len(tickets), "output": str(output_path)}, ensure_ascii=False, indent=2))
 
 

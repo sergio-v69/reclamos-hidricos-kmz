@@ -1,8 +1,13 @@
 import csv
 import json
-import zipfile
+import math
 from pathlib import Path
 from xml.sax.saxutils import escape
+
+try:
+    from safe_io import atomic_write_bytes, atomic_write_csv, kmz_bytes
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.safe_io import atomic_write_bytes, atomic_write_csv, kmz_bytes
 
 
 def display_value(value):
@@ -42,12 +47,7 @@ def generate_kmz(rows, kmz_path, name="Reclamos Hidricos geolocalizados"):
   </Document>
 </kml>
 """
-    kmz_path = Path(kmz_path)
-    kmz_path.parent.mkdir(parents=True, exist_ok=True)
-    kml_path = kmz_path.parent / "doc.kml"
-    kml_path.write_text(kml, encoding="utf-8")
-    with zipfile.ZipFile(kmz_path, "w", zipfile.ZIP_DEFLATED) as file:
-        file.write(kml_path, "doc.kml")
+    atomic_write_bytes(kmz_path, kmz_bytes(kml))
     return len(mapped)
 
 
@@ -71,14 +71,57 @@ def read_csv_rows(csv_path):
 
 
 def write_csv_rows(csv_path, fieldnames, rows):
-    with Path(csv_path).open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    atomic_write_csv(csv_path, fieldnames, rows)
+
+
+RESISTENCIA_BOUNDS = {"lat_min": -27.55, "lat_max": -27.30, "lng_min": -59.10, "lng_max": -58.85}
+
+
+def parse_coordinate(value):
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(str(value).strip().replace(",", "."))
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def validate_corrections(corrections, bounds=None):
+    """Revisa todas las correcciones antes de escribir. Devuelve {ticket: (lat, lng)} o lanza ValueError."""
+    bounds = bounds or RESISTENCIA_BOUNDS
+    if not isinstance(corrections, list):
+        raise ValueError("El campo corrections debe ser una lista.")
+    valid = {}
+    problems = []
+    for index, item in enumerate(corrections, start=1):
+        if not isinstance(item, dict):
+            problems.append(f"fila {index}: formato invalido")
+            continue
+        key = correction_key(item)
+        label = key or f"fila {index}"
+        if not key:
+            problems.append(f"fila {index}: falta el numero de ticket")
+            continue
+        lat = parse_coordinate(item.get("lat"))
+        lng = parse_coordinate(item.get("lng"))
+        if lat is None or lng is None:
+            problems.append(f"ticket {label}: coordenadas vacias o no numericas")
+            continue
+        if not (bounds["lat_min"] <= lat <= bounds["lat_max"] and bounds["lng_min"] <= lng <= bounds["lng_max"]):
+            problems.append(f"ticket {label}: la coordenada ({lat}, {lng}) queda fuera del area de Resistencia")
+            continue
+        valid[key] = (lat, lng)
+    if problems:
+        shown = "; ".join(problems[:10])
+        extra = f" (y {len(problems) - 10} mas)" if len(problems) > 10 else ""
+        raise ValueError(f"No se guardo nada. Revise estas correcciones: {shown}{extra}.")
+    return valid
 
 
 def apply_corrections(csv_path, kmz_path, corrections):
     csv_path = Path(csv_path)
+    coordinates = validate_corrections(corrections)
     rows, fieldnames = read_csv_rows(csv_path)
 
     correction_by_key = {correction_key(item): item for item in corrections if correction_key(item)}
@@ -90,8 +133,9 @@ def apply_corrections(csv_path, kmz_path, corrections):
         correction = correction_by_key.get(row_key(row))
         if not correction:
             continue
-        row["lat"] = str(correction["lat"])
-        row["lng"] = str(correction["lng"])
+        lat, lng = coordinates[row_key(row)]
+        row["lat"] = str(lat)
+        row["lng"] = str(lng)
         if correction.get("direccion_corregida"):
             row["direccion_corregida"] = str(correction["direccion_corregida"]).strip()
         if correction.get("nota_correccion"):

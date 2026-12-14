@@ -8,6 +8,7 @@ import logging
 import logging.handlers
 import os
 import secrets
+import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
@@ -33,6 +34,7 @@ from ml_location_approval import (
     reverse_geocode,
 )
 from ml_geolocation import run as run_ml_geolocation
+from safe_io import atomic_write_text, configure_backups
 
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
@@ -43,6 +45,12 @@ FILE_IN_USE_ERROR = (
     "Cierrelo y vuelva a intentar."
 )
 TOKEN_HEADER = "X-Token"
+WRITE_LOCK_TIMEOUT_SECONDS = 120
+BUSY_ERROR = "El servidor esta terminando otra operacion. Espere unos segundos y vuelva a intentar."
+# Un solo pedido de escritura a la vez: evita que dos guardados simultaneos se pisen.
+WRITE_LOCK = threading.Lock()
+READ_ONLY_ENDPOINTS = {"/api/test-geocode", "/api/reverse-geocode"}
+change_log = logging.getLogger("cambios")
 
 # Se inserta en cada pagina HTML que sirve el servidor. Agrega el token de la sesion a los
 # pedidos fetch y XMLHttpRequest que la pagina hace a /api/ en el mismo servidor.
@@ -215,7 +223,38 @@ class EditHandler(SimpleHTTPRequestHandler):
             self.discard_body()
             self.send_json({"ok": False, "error": exc.message}, status=exc.status)
             return
-        getattr(self, handler_name)()
+        if not WRITE_LOCK.acquire(timeout=WRITE_LOCK_TIMEOUT_SECONDS):
+            self.send_json({"ok": False, "error": BUSY_ERROR}, status=503)
+            return
+        try:
+            getattr(self, handler_name)()
+        finally:
+            WRITE_LOCK.release()
+        self.log_change()
+
+    def log_change(self):
+        endpoint = urlsplit(self.path).path
+        if endpoint in READ_ONLY_ENDPOINTS:
+            return
+        payload = self._payload if isinstance(self._payload, dict) else {}
+        tickets = []
+        if payload.get("ticket"):
+            tickets.append(str(payload.get("ticket")))
+        corrections = payload.get("corrections")
+        if isinstance(corrections, list):
+            for item in corrections:
+                if isinstance(item, dict):
+                    key = str(item.get("ticket") or item.get("id") or "").strip()
+                    if item.get("delete") is True:
+                        key = f"{key}(borrar)"
+                    tickets.append(key)
+        shown = ",".join(tickets[:50]) + (f",... ({len(tickets)} en total)" if len(tickets) > 50 else "")
+        change_log.info(
+            "%s estado=%s tickets=%s",
+            endpoint,
+            getattr(self, "_last_status", "?"),
+            shown or "-",
+        )
 
     def discard_body(self):
         self.close_connection = True
@@ -388,6 +427,7 @@ class EditHandler(SimpleHTTPRequestHandler):
             save_address_corrections(
                 self.period_corrections_path,
                 payload.get("corrections", []),
+                allow_empty=True,
             )
             with self.period_csv_path.open("r", encoding="utf-8-sig", newline="") as file:
                 before_rows = list(csv.DictReader(file))
@@ -460,7 +500,7 @@ class EditHandler(SimpleHTTPRequestHandler):
     def handle_geocode_corrected_addresses(self):
         try:
             payload = self.read_payload()
-            save_address_corrections(self.address_corrections_path, payload.get("corrections", []))
+            save_address_corrections(self.address_corrections_path, payload.get("corrections", []), allow_empty=True)
             result = geocode_corrected_addresses(
                 self.copy_csv_path,
                 self.copy_kmz_path,
@@ -582,7 +622,7 @@ class EditHandler(SimpleHTTPRequestHandler):
                 suspicious_csv,
                 min_score=35,
             )
-            summary_json.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+            atomic_write_text(summary_json, json.dumps(result, ensure_ascii=False, indent=2))
             build_normalizer(
                 all_review_csv,
                 self.address_corrections_path,
@@ -629,6 +669,7 @@ class EditHandler(SimpleHTTPRequestHandler):
             self.send_error_json(exc)
 
     def send_json(self, payload, status=200):
+        self._last_status = status
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -649,20 +690,25 @@ def inject_token(html_text, token):
     return html_text[:index] + "\n" + snippet + html_text[index:]
 
 
-def configure_file_logging(log_dir):
-    log_dir = Path(log_dir)
-    log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = (log_dir / "servidor.log").resolve()
-    root = logging.getLogger()
-    for handler in root.handlers:
+def add_file_handler(logger, log_path):
+    for handler in logger.handlers:
         if getattr(handler, "baseFilename", None) == str(log_path):
             return log_path
     handler = logging.handlers.RotatingFileHandler(log_path, maxBytes=2_000_000, backupCount=5, encoding="utf-8")
     handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
-    root.addHandler(handler)
-    if root.level > logging.INFO or root.level == logging.NOTSET:
-        root.setLevel(logging.INFO)
+    logger.addHandler(handler)
+    if logger.level > logging.INFO or logger.level == logging.NOTSET:
+        logger.setLevel(logging.INFO)
     return log_path
+
+
+def configure_file_logging(log_dir):
+    """Errores y avisos en logs/servidor.log; cada cambio de datos en logs/cambios.log."""
+    log_dir = Path(log_dir)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    server_log = add_file_handler(logging.getLogger(), (log_dir / "servidor.log").resolve())
+    add_file_handler(change_log, (log_dir / "cambios.log").resolve())
+    return server_log
 
 
 def prepare_server(server, backup_root=None, log_dir=None):
@@ -670,6 +716,7 @@ def prepare_server(server, backup_root=None, log_dir=None):
     EditHandler.api_token = secrets.token_urlsafe(32)
     if log_dir is not None:
         configure_file_logging(log_dir)
+    configure_backups(backup_root)
     return server
 
 

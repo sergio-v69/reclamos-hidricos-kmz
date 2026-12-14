@@ -4,6 +4,11 @@ import json
 from pathlib import Path
 
 try:
+    from safe_io import atomic_write_text
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.safe_io import atomic_write_text
+
+try:
     from html_safe import fill_template, html_text, json_for_script
 except ImportError:  # importado como src.<modulo> desde las pruebas
     from src.html_safe import fill_template, html_text, json_for_script
@@ -522,10 +527,7 @@ def build_map(input_csv, output_html):
             )
     output_path = Path(output_html)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(
-        fill_template(HTML_TEMPLATE, {"DATA": json_for_script(tickets)}),
-        encoding="utf-8",
-    )
+    atomic_write_text(output_path, fill_template(HTML_TEMPLATE, {"DATA": json_for_script(tickets)}))
     return {"tickets": len(tickets), "output": str(output_path)}
 
 

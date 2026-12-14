@@ -88,6 +88,23 @@ python src/edit_server.py
 
 Luego abre `http://127.0.0.1:8765/mapa_reclamos_interactivo.html`. Al presionar `Actualizar CSV/KMZ`, el servidor aplica las correcciones guardadas al CSV y regenera el KMZ.
 
+## Servidor de edicion: seguridad y respaldos
+
+- Las paginas (mapas, normalizadores, revision ML) se abren siempre desde el servidor
+  (`Iniciar servidor.bat` o la pagina principal en `http://127.0.0.1:<puerto>/`). Abiertas con
+  doble clic desde la carpeta no pueden guardar: el servidor solo acepta pedidos de sus propias
+  paginas, en JSON y con el token de la sesion.
+- Si el servidor se reinicia con una pagina abierta, al guardar pide recargarla (F5).
+- Cada archivo CSV/JSON/KMZ se escribe de forma atomica y antes se copia a
+  `outputs/respaldos/AAAA-MM-DD/HHMMSS_<archivo>` (una copia por archivo cada 5 minutos como
+  maximo; se borran las carpetas de mas de 30 dias).
+- `logs/servidor.log` guarda los errores; `logs/cambios.log` cada pedido que cambio datos.
+- Guardar correcciones de direccion agrega o actualiza tickets sin borrar los demas. Un envio
+  vacio se rechaza. Para borrar una correccion se usa el boton "Borrar correccion" y luego
+  "Guardar correcciones".
+- Las coordenadas se validan antes de escribir (numeros dentro del area de Resistencia); si una
+  sola correccion es invalida no se guarda ninguna.
+
 ## Precision
 
 La geolocalizacion automatica no siempre encuentra direcciones informales como manzana/parcela, barrios sin altura, intersecciones ambiguas o textos incompletos. Por eso el script solo genera puntos cuando encuentra una coordenada dentro del area configurada para Resistencia, Chaco.

@@ -11,6 +11,11 @@ from apply_location_corrections import generate_kmz
 from build_interactive_map import build_map
 from geocode_reclamos import geocode, in_bounds, parse_number
 
+try:
+    from safe_io import atomic_write_csv, atomic_write_text
+except ImportError:  # importado como src.<modulo> desde las pruebas
+    from src.safe_io import atomic_write_csv, atomic_write_text
+
 
 def load_json(path, default):
     path = Path(path)
@@ -20,9 +25,7 @@ def load_json(path, default):
 
 
 def save_json(path, data):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
 
 
 def ticket_key(row):
@@ -51,10 +54,44 @@ def normalized_corrections(items):
     return corrections
 
 
-def save_address_corrections(path, items):
-    corrections = normalized_corrections(items)
-    save_json(path, corrections)
-    return {"saved": len(corrections), "path": str(Path(path))}
+def deleted_correction_keys(items):
+    keys = set()
+    for item in items or []:
+        if isinstance(item, dict) and item.get("delete") is True:
+            key = str(item.get("ticket") or item.get("id") or "").strip()
+            if key.endswith(".0"):
+                key = key[:-2]
+            if key:
+                keys.add(key)
+    return keys
+
+
+def save_address_corrections(path, items, allow_empty=False):
+    """Agrega o actualiza correcciones sin borrar las demas.
+
+    Solo se borra una correccion si llega explicitamente con "delete": true.
+    Un envio vacio se rechaza (salvo allow_empty=True) para que nunca pueda vaciar el archivo.
+    """
+    if items is None:
+        items = []
+    if not isinstance(items, list):
+        raise ValueError("El campo corrections debe ser una lista.")
+    deletes = deleted_correction_keys(items)
+    incoming = normalized_corrections(
+        item for item in items if isinstance(item, dict) and item.get("delete") is not True
+    )
+    if not incoming and not deletes:
+        if allow_empty:
+            return {"saved": 0, "deleted": 0, "total": len(load_address_corrections(path)), "path": str(Path(path))}
+        raise ValueError("No llego ninguna correccion para guardar. No se cambio nada.")
+    merged = dict(load_address_corrections(path))
+    merged.update(incoming)
+    deleted = 0
+    for key in deletes:
+        if key not in incoming and merged.pop(key, None) is not None:
+            deleted += 1
+    save_json(path, merged)
+    return {"saved": len(incoming), "deleted": deleted, "total": len(merged), "path": str(Path(path))}
 
 
 def load_address_corrections(path):
@@ -282,18 +319,17 @@ def write_unresolved(rows, unresolved_csv, corrections):
             base_fields.append(field)
     if "consulta_sugerida" not in base_fields:
         base_fields.append("consulta_sugerida")
-    with unresolved_csv.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=base_fields)
-        writer.writeheader()
-        for row in unresolved:
-            correction = corrections.get(ticket_key(row), {})
-            output = {field: row.get(field, "") for field in base_fields}
-            output["direccion_corregida"] = correction.get("correctedAddress", row.get("direccion_corregida", ""))
-            output["nota_correccion"] = correction.get("note", row.get("nota_correccion", ""))
-            output["requiere_llamada_vecino"] = "SI" if correction.get("needsPrecision") else row.get(
-                "requiere_llamada_vecino", ""
-            )
-            writer.writerow(output)
+    output_rows = []
+    for row in unresolved:
+        correction = corrections.get(ticket_key(row), {})
+        output = {field: row.get(field, "") for field in base_fields}
+        output["direccion_corregida"] = correction.get("correctedAddress", row.get("direccion_corregida", ""))
+        output["nota_correccion"] = correction.get("note", row.get("nota_correccion", ""))
+        output["requiere_llamada_vecino"] = "SI" if correction.get("needsPrecision") else row.get(
+            "requiere_llamada_vecino", ""
+        )
+        output_rows.append(output)
+    atomic_write_csv(unresolved_csv, base_fields, output_rows)
     return len(unresolved)
 
 
@@ -305,16 +341,15 @@ def write_needs_call_csv(rows, call_csv, corrections):
     for field in ["direccion_corregida", "nota_correccion", "requiere_llamada_vecino"]:
         if field not in base_fields:
             base_fields.append(field)
-    with call_csv.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=base_fields)
-        writer.writeheader()
-        for row in call_rows:
-            correction = corrections.get(ticket_key(row), {})
-            output = {field: row.get(field, "") for field in base_fields}
-            output["direccion_corregida"] = correction.get("correctedAddress", row.get("direccion_corregida", ""))
-            output["nota_correccion"] = correction.get("note", row.get("nota_correccion", ""))
-            output["requiere_llamada_vecino"] = "SI"
-            writer.writerow(output)
+    output_rows = []
+    for row in call_rows:
+        correction = corrections.get(ticket_key(row), {})
+        output = {field: row.get(field, "") for field in base_fields}
+        output["direccion_corregida"] = correction.get("correctedAddress", row.get("direccion_corregida", ""))
+        output["nota_correccion"] = correction.get("note", row.get("nota_correccion", ""))
+        output["requiere_llamada_vecino"] = "SI"
+        output_rows.append(output)
+    atomic_write_csv(call_csv, base_fields, output_rows)
     return {"call_count": len(call_rows), "call_csv": str(call_csv)}
 
 
@@ -391,10 +426,7 @@ def geocode_corrected_addresses(
                 row["fuente"] = "Direccion corregida manual"
                 updated += 1
 
-    with csv_path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
-        writer.writeheader()
-        writer.writerows(rows)
+    atomic_write_csv(csv_path, fieldnames, rows)
 
     mapped = generate_kmz(rows, kmz_path)
     build_map(csv_path, map_html_path, call_csv)

@@ -223,12 +223,15 @@ class ServerSandbox:
             self.server.server_close()
         for name, value in self._saved.items():
             setattr(EditHandler, name, value)
-        root_logger = logging.getLogger()
-        for handler in list(root_logger.handlers):
-            filename = getattr(handler, "baseFilename", "")
-            if filename and Path(filename).resolve().is_relative_to(self.root.resolve()):
-                root_logger.removeHandler(handler)
-                handler.close()
+        configure_backups = getattr(sys.modules.get("safe_io"), "configure_backups", None)
+        if configure_backups:
+            configure_backups(None)
+        for logger in (logging.getLogger(), logging.getLogger("cambios")):
+            for handler in list(logger.handlers):
+                filename = getattr(handler, "baseFilename", "")
+                if filename and Path(filename).resolve().is_relative_to(self.root.resolve()):
+                    logger.removeHandler(handler)
+                    handler.close()
         self.temp.cleanup()
 
     @property
